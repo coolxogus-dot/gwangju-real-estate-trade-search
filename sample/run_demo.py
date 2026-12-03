@@ -1,0 +1,117 @@
+"""Run the Tkinter portfolio demo with synthetic data and no network access."""
+
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import gwangju_trade_search as trade
+
+
+def run_demo(verify, screenshots):
+    with TemporaryDirectory(prefix="gwangju-demo-") as folder:
+        previous = Path.cwd()
+        os.chdir(folder)
+        try:
+            show_demo(verify, screenshots)
+        finally:
+            os.chdir(previous)
+
+
+def show_demo(verify, screenshots):
+    building = Path("demo-building.txt")
+    fields = [""] * 27
+    fields[:4] = ["2914010100", "광주광역시", "서구", "시연동"]
+    fields[8:14] = ["291400000000", "시연로", "0", "10", "0", "시연아파트"]
+    fields[15] = "DEMO-1"
+    fields[26] = "1"
+    building.write_text("|".join(fields), encoding="utf-8")
+    assert trade.import_gwangju_road_txt_to_db(str(building)) == 1
+
+    ym = datetime.now().strftime("%Y%m")
+    shared = (
+        f"<dealYear>{ym[:4]}</dealYear><dealMonth>{ym[4:]}</dealMonth>"
+        "<aptNm>시연아파트</aptNm><umdNm>시연동</umdNm><roadNm>시연로</roadNm>"
+        "<roadNmBonbun>10</roadNmBonbun><roadNmBubun>0</roadNmBubun>"
+        "<excluUseAr>84.95</excluUseAr><floor>8</floor><sggCd>12240</sggCd>"
+    )
+    xml = (
+        "<response><header><resultCode>00</resultCode></header><body><items>"
+        f"<item>{shared}<dealDay>1</dealDay><dealAmount>50,000</dealAmount></item>"
+        f"<item>{shared}<dealDay>2</dealDay><dealAmount>51,000</dealAmount>"
+        "<cdealType>O</cdealType></item></items><pageNo>1</pageNo><numOfRows>1000</numOfRows><totalCount>2</totalCount></body></response>"
+    )
+    response = Mock(status_code=200, text=xml)
+    root = trade.tk.Tk()
+    try:
+        root.geometry(f"{min(1400, root.winfo_screenwidth() - 42)}x{min(850, root.winfo_screenheight() - 100)}+18+20")
+        app = trade.GwangjuTradeSearchApp(root)
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.title("광주 아파트 실거래가 조회 | 오프라인 데모 · 합성 데이터")
+        app.entry_api_key.delete(0, trade.tk.END)
+        app.entry_api_key.insert(0, "offline-demo")
+        app.combo_months.set("1")
+        root.update()
+
+        def capture(name):
+            if screenshots is None:
+                return
+            from PIL import ImageGrab
+            root.attributes("-topmost", True)
+            root.update()
+            root.after(250)
+            root.update()
+            x, y = root.winfo_rootx(), root.winfo_rooty()
+            ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(screenshots / name)
+
+        capture("01-app.png")
+        with patch.object(trade.requests, "get", return_value=response) as api:
+            app.entry_keyword.insert(0, "시연로 10")
+            app.run_address_search()
+            rows = app.tree_addr.get_children()
+            assert len(rows) == 1
+            app.tree_addr.selection_set(rows[0])
+            app.on_select_address(None)
+            capture("02-address.png")
+            app.run_trade_search()
+            assert len(app.tree_trade.get_children()) == 2
+            assert api.call_count == 1
+            assert api.call_args.kwargs["params"]["LAWD_CD"] == "12240"
+            assert api.call_args.kwargs["params"]["DEAL_YMD"] == ym
+            app.run_trade_search()
+            assert api.call_count == 1
+            assert app.last_cache_info["cached_months"] == [ym]
+            assert trade.get_api_usage_info()["used"] == 1
+            capture("03-trades.png")
+
+            if verify:
+                target = Path("demo-result.xlsx").resolve()
+                with patch.object(trade.filedialog, "asksaveasfilename", return_value=str(target)), patch.object(trade.messagebox, "showinfo"):
+                    app.save_trade_excel()
+                result = pd.read_excel(target)
+                assert list(result["거래금액_만원"]) == [51000, 50000]
+                assert list(result["해제여부"].dropna()) == ["O"]
+                print("PASS: address import/search, XML, filter, cache, API counter, cancellation and XLSX")
+            else:
+                root.mainloop()
+    finally:
+        root.destroy()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify", action="store_true")
+    parser.add_argument("--screenshots", type=Path, help="Output directory (requires Pillow and a visible desktop)")
+    args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots = args.screenshots.resolve()
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    run_demo(args.verify, args.screenshots)
+
+
