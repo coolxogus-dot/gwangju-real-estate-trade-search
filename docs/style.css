@@ -1,0 +1,33 @@
+:root { color-scheme: light; --ink: #142c34; --deep: #123e43; --paper: #f8f7ef; --accent: #f4d47c; }
+* { box-sizing: border-box; }
+html { scroll-padding-top: 1rem; }
+body { margin: 0; color: var(--ink); background: var(--paper); font: 1rem/1.7 "Malgun Gothic", system-ui, sans-serif; }
+a { color: inherit; text-underline-offset: .24em; }
+a:focus-visible { outline: 3px solid #aa5a10; outline-offset: 4px; }
+.wrap { width: min(70rem, calc(100% - 2.5rem)); margin-inline: auto; }
+header { background: #fff; }
+nav, nav div { display: flex; flex-wrap: wrap; gap: .6rem 1.35rem; align-items: center; }
+nav { justify-content: space-between; padding-block: .9rem; }
+.brand { font-weight: 800; text-decoration: none; }
+.hero { color: #fff; background: var(--deep); padding: clamp(3rem, 9vw, 7rem) 0; }
+.eyebrow { color: var(--accent); font-weight: 700; }
+h1, h2, h3 { line-height: 1.22; letter-spacing: -.045em; }
+h1 { font-size: clamp(2.65rem, 7vw, 5.8rem); margin: .5rem 0 1rem; }
+h2 { font-size: clamp(1.75rem, 4vw, 2.7rem); margin: 0 0 1rem; }
+.intro { max-width: 40rem; font-size: 1.15rem; margin-bottom: 1.6rem; }
+.button { display: inline-block; padding: .65rem 1rem; background: var(--accent); color: var(--ink); font-weight: 800; text-decoration: none; border-radius: .3rem; }
+.block { padding-block: clamp(2.8rem, 6vw, 5rem); }
+.block p { max-width: 52rem; }
+.steps { list-style-position: inside; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: 1rem; margin: 1.6rem 0 0; padding: 0; }
+.steps li { background: #fff; padding: 1.1rem; border-top: 3px solid var(--deep); }
+.steps span { display: block; margin-top: .35rem; }
+.demo { background: #e5efea; }
+figure { margin: 1.5rem 0; }
+img { display: block; width: 100%; height: auto; border: 1px solid #9fb6b1; }
+figcaption { margin-top: .65rem; }
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; background: #fff; width: min(100%, 38rem); text-align: left; }
+caption { text-align: left; font-weight: 800; padding-bottom: .5rem; }
+th, td { padding: .55rem .65rem; border-bottom: 1px solid #becfca; }
+th { background: var(--deep); color: #fff; }
+footer { background: var(--deep); color: #fff; padding-block: 1.5rem; }
