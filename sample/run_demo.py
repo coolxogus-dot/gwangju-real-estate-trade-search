@@ -51,6 +51,8 @@ def show_demo(verify, screenshots):
     )
     response = Mock(status_code=200, text=xml)
     root = trade.tk.Tk()
+    if screenshots is None:
+        root.withdraw()
     try:
         root.geometry(f"{min(1400, root.winfo_screenwidth() - 42)}x{min(850, root.winfo_screenheight() - 100)}+18+20")
         app = trade.GwangjuTradeSearchApp(root)
@@ -102,12 +104,12 @@ def show_demo(verify, screenshots):
                 assert list(result["해제여부"].dropna()) == ["O"]
                 print("PASS: address import/search, XML, filter, cache, API counter, cancellation and XLSX")
 
-        demo_dashboard(root, ym, xml, verify, capture)
+        demo_dashboard(root, ym, xml, verify, capture, capture_detail=screenshots is not None)
     finally:
         root.destroy()
 
 
-def demo_dashboard(root, ym, xml, verify, capture):
+def demo_dashboard(root, ym, xml, verify, capture, *, capture_detail):
     month = pd.Period(ym, freq="M")
     for offset, amount in ((1, "49,000"), (2, "48,000"), (3, "47,000")):
         previous = month - offset
@@ -124,6 +126,7 @@ def demo_dashboard(root, ym, xml, verify, capture):
     )
     root.withdraw()
     window = trade.tk.Toplevel(root)
+    window.withdraw()
     window.protocol("WM_DELETE_WINDOW", root.quit)
     with patch.object(trade, "find_complex_info", return_value=profile):
         app = trade.DashboardApplication(window, auto_refresh=False)
@@ -132,8 +135,13 @@ def demo_dashboard(root, ym, xml, verify, capture):
         home.start.set(str(max(month - 3, pd.Period("2025-01"))))
         home.district.set("서구")
         home.render()
+        window.deiconify()
         root.update()
         capture("04-dashboard.png", window)
+
+        if not verify and not capture_detail:
+            root.mainloop()
+            return
 
         rank = home.ranking_table.get_children()[0]
         home.ranking_table.selection_set(rank)

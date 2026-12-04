@@ -2666,5 +2666,7 @@ if __name__ == "__main__":
         output = args.output or Path(f"광주_아파트매매_{args.api_day:%Y%m%d}_API.csv")
         raise SystemExit(run_api_day(args.api_day, output))
     root = tk.Tk()
+    root.withdraw()
     app = DashboardApplication(root)
+    root.deiconify()
     root.mainloop()
