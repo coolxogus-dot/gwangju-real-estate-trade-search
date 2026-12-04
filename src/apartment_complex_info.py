@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 import re
 import unicodedata
 from urllib.parse import unquote
@@ -97,7 +98,13 @@ def _name(value):
 
 def _number(value):
     text = str(value if value is not None else "").replace(",", "").strip()
-    return int(text) if text.isdecimal() else None
+    try:
+        number = Decimal(text)
+    except InvalidOperation:
+        return None
+    if number.is_finite() and number >= 0 and number == number.to_integral_value():
+        return int(number)
+    return None
 
 
 def _address_numbers(text, label):
@@ -119,7 +126,7 @@ def matches_road(actual, road, main, sub):
 
 def _matches_address(info, address, parcel):
     road_address = str(info.get("doroJuso") or "").strip()
-    if road_address and road_address != "-":
+    if road_address and road_address != "-" and address.get("road_name") and _number(address.get("building_main_no")) is not None:
         return matches_road(
             road_address, address.get("road_name"), address.get("building_main_no"),
             address.get("building_sub_no"),

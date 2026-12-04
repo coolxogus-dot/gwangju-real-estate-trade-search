@@ -6,12 +6,14 @@ import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import gwangju_trade_search as trade
+from apartment_complex_info import ComplexInfo
 
 
 def run_demo(verify, screenshots):
@@ -59,16 +61,17 @@ def show_demo(verify, screenshots):
         app.combo_months.set("1")
         root.update()
 
-        def capture(name):
+        def capture(name, window=root):
             if screenshots is None:
                 return
             from PIL import ImageGrab
-            root.attributes("-topmost", True)
+            window.attributes("-topmost", True)
             root.update()
             root.after(250)
             root.update()
-            x, y = root.winfo_rootx(), root.winfo_rooty()
-            ImageGrab.grab(bbox=(x, y, x + root.winfo_width(), y + root.winfo_height())).save(screenshots / name)
+            x, y = window.winfo_rootx(), window.winfo_rooty()
+            ImageGrab.grab(bbox=(x, y, x + window.winfo_width(), y + window.winfo_height())).save(screenshots / name)
+            window.attributes("-topmost", False)
 
         capture("01-app.png")
         with patch.object(trade.requests, "get", return_value=response) as api:
@@ -98,10 +101,59 @@ def show_demo(verify, screenshots):
                 assert list(result["거래금액_만원"]) == [51000, 50000]
                 assert list(result["해제여부"].dropna()) == ["O"]
                 print("PASS: address import/search, XML, filter, cache, API counter, cancellation and XLSX")
-            else:
-                root.mainloop()
+
+        demo_dashboard(root, ym, xml, verify, capture)
     finally:
         root.destroy()
+
+
+def demo_dashboard(root, ym, xml, verify, capture):
+    month = pd.Period(ym, freq="M")
+    for offset, amount in ((1, "49,000"), (2, "48,000"), (3, "47,000")):
+        previous = month - offset
+        old_xml = xml.replace(f"<dealYear>{month.year}</dealYear>", f"<dealYear>{previous.year}</dealYear>")
+        old_xml = old_xml.replace(f"<dealMonth>{ym[4:]}</dealMonth>", f"<dealMonth>{previous.month}</dealMonth>")
+        rows, *_ = trade.parse_molit_xml(old_xml.replace("50,000", amount))
+        trade.save_trade_month_cache("12240", previous.strftime("%Y%m"), rows[:1])
+
+    # All service responses and identifiers in this portfolio demo are synthetic.
+    trade.save_apartment_service_keys("offline-demo", "offline-demo")
+    profile = ComplexInfo(
+        code="DEMO-1", name="시연아파트", address="광주광역시 서구 시연로 10",
+        households=320, buildings=4, approval_date="2019-05-10", heating="개별난방", parking=400,
+    )
+    root.withdraw()
+    window = trade.tk.Toplevel(root)
+    window.protocol("WM_DELETE_WINDOW", root.quit)
+    with patch.object(trade, "find_complex_info", return_value=profile):
+        app = trade.DashboardApplication(window, auto_refresh=False)
+        window.title("광주 실거래가 대시보드 | 합성 오프라인 데모")
+        home = app.home
+        home.start.set(str(max(month - 3, pd.Period("2025-01"))))
+        home.district.set("서구")
+        home.render()
+        root.update()
+        capture("04-dashboard.png", window)
+
+        rank = home.ranking_table.get_children()[0]
+        home.ranking_table.selection_set(rank)
+        home.open_ranked_complex(Mock(type=trade.tk.EventType.KeyPress))
+        detail = app.last_detail[0]
+        deadline = monotonic() + 8
+        while detail.master_cards[0][0].cget("text") == "—" and monotonic() < deadline:
+            root.update()
+            sleep(.025)
+        assert detail.master_cards[0][0].cget("text") == "320세대"
+        detail.area_chips["84.95"].invoke()
+        detail.master_label.configure(text="합성 오프라인 데모용 단지 기본정보")
+        root.update()
+        assert detail.series_stats.total == home.stats.total
+        capture("05-complex-detail.png", detail.window)
+        if verify:
+            print("PASS: dashboard, district ranking, detail navigation, area filter and simulated complex profile")
+        else:
+            detail.window.destroy()
+            root.mainloop()
 
 
 if __name__ == "__main__":

@@ -20,6 +20,9 @@ from threading import Thread
 
 
 from apartment_complex_info import ComplexInfoError, find_complex_info
+from apartment_master import ApartmentMaster, area_key, area_values, master_identity
+from trade_dashboard import ALL_AREAS, COMPLEX_FIELDS, TradeDashboard, complex_value
+from apartment_search import ApartmentSearch
 
 warnings.filterwarnings(
     "ignore",
@@ -224,6 +227,11 @@ def init_trade_cache_db():
     cur.execute("CREATE TABLE IF NOT EXISTS apartment_trade_snapshot AS SELECT * FROM apartment_trade WHERE 0")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_trade_snapshot_month ON apartment_trade_snapshot(lawd_cd, deal_ymd)")
 
+    cur.execute("""CREATE INDEX IF NOT EXISTS idx_trade_complex_area
+                   ON apartment_trade(lawd_cd, law_dong, apt_name, jibun, exclu_area)""")
+    cur.execute("""CREATE INDEX IF NOT EXISTS idx_trade_snapshot_complex_area
+                   ON apartment_trade_snapshot(lawd_cd, law_dong, apt_name, jibun, exclu_area)""")
+
     conn.commit()
     conn.close()
 
@@ -350,6 +358,11 @@ def load_trade_cache(lawd_cd: str, deal_ymd_list: list[str]) -> pd.DataFrame:
     """
     init_trade_cache_db()
 
+    with closing(sqlite3.connect(TRADE_CACHE_DB_FILE)) as conn:
+        return read_trade_cache(conn, lawd_cd, deal_ymd_list)
+
+
+def read_trade_cache(conn, lawd_cd: str, deal_ymd_list: list[str]) -> pd.DataFrame:
     if not deal_ymd_list:
         return pd.DataFrame()
 
@@ -396,8 +409,28 @@ def load_trade_cache(lawd_cd: str, deal_ymd_list: list[str]) -> pd.DataFrame:
         ORDER BY 거래일 DESC
     """
 
-    with closing(sqlite3.connect(TRADE_CACHE_DB_FILE)) as conn:
-        return pd.read_sql_query(query, conn, params=params)
+    return pd.read_sql_query(query, conn, params=params)
+
+
+def load_dashboard_data():
+    path = Path(TRADE_CACHE_DB_FILE).resolve()
+    if not path.is_file():
+        return pd.DataFrame(), {}
+    today = date.today()
+    months = months_back_list((today.year - 2025) * 12 + today.month)
+    frames, coverage = [], {}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        for code, name in GWANGJU_DISTRICTS.items():
+            data = read_trade_cache(conn, code, months)
+            frames.append(data.assign(자치구=name))
+            observed = set(data["조회년월"].tolist())
+            observed.update(month for month, in conn.execute(
+                "SELECT deal_ymd FROM trade_cache_month WHERE lawd_cd = ? AND row_count = 0",
+                (code,),
+            ))
+            coverage[name] = {f"{month[:4]}-{month[4:]}" for month in observed if month in months}
+    return pd.concat(frames, ignore_index=True), coverage
 
 
 def get_missing_trade_months(lawd_cd: str, months: int) -> tuple[list[str], list[str]]:
@@ -1142,9 +1175,40 @@ def filter_trade_by_selected_address(
     return df.loc[matched].reset_index(drop=True)
 
 
+def collect_complex_areas(district, name, address, parcel, selected_area):
+    today = date.today()
+    months = months_back_list((today.year - 2025) * 12 + today.month)
+    path = Path(TRADE_CACHE_DB_FILE).resolve()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        history = read_trade_cache(conn, district, months)
+    matched = filter_trade_by_selected_address(history, address, name)
+    lot = str(parcel or "").strip()
+    if lot and lot not in {"nan", "-"}:
+        matched = matched.loc[matched["지번"].fillna("").astype(str).str.strip().eq(lot)]
+    return area_values([selected_area, *matched["전용면적"].tolist()])
+
+
+def read_complex_master(row, address, list_key, basic_key, *, refresh=False):
+    district = require_gwangju_district(address["law_dong_cd"][:5])
+    name = row["아파트명"]
+    parcel = complex_value(row.get("지번"))
+    identity = master_identity(district, name, address, parcel)
+    areas = collect_complex_areas(district, name, address, parcel, row.get("전용면적"))
+
+    def fetch_profile():
+        if not list_key or not basic_key:
+            raise ComplexInfoError("API 관리에서 승인된 공동주택 키를 입력하세요.")
+        return find_complex_info(list_key, district, name, address, parcel, basic_service_key=basic_key)
+
+    return ApartmentMaster().lookup(identity, areas, fetch_profile, refresh=refresh)
+
+
 class GwangjuTradeSearchApp:
-    def __init__(self, root):
+    def __init__(self, root, *, manage_api=None, open_detail=None, on_api_state=None, auto_refresh=True):
         self.root = root
+        self.manage_api = manage_api
+        self.open_detail = open_detail
+        self.on_api_state = on_api_state
         self.root.title("광주 건물DB 기반 국토교통부 아파트 실거래가 조회")
         self.root.geometry("1400x850")
         self.root.minsize(960, 720)
@@ -1161,11 +1225,12 @@ class GwangjuTradeSearchApp:
         self.api_history = deque(maxlen=1000)
         self.api_log_window = None
         self.apartment_settings_window = None
+        self.dashboard = None
 
         init_trade_cache_db()
 
         self.create_widgets()
-        if self.saved_config.get("molit_service_key", "").strip():
+        if auto_refresh and self.saved_config.get("molit_service_key", "").strip():
             self.root.after(150, self.start_api_refresh)
 
     def create_widgets(self):
@@ -1332,14 +1397,29 @@ class GwangjuTradeSearchApp:
         ttk.Button(
             search, text="주소 검색", style="Accent.TButton", command=self.run_address_search
         ).grid(row=1, column=1, padx=8)
-        ttk.Button(search, text="전체 초기화", command=self.reset_all_results).grid(row=1, column=2)
+        if not self.manage_api:
+            ttk.Button(search, text="전체 초기화", command=self.reset_all_results).grid(row=1, column=2)
         ttk.Label(search, text="예: 구성로 200", style="Hero.TLabel").grid(row=2, column=0, sticky="w")
+        if self.manage_api:
+            ttk.Button(hero, text="주소 DB 등록", command=self.load_txt_file).place(relx=1, anchor="ne")
+            return
         self.api_refresh_button = ttk.Button(
             hero, text="API 자료 갱신", style="Accent.TButton", command=self.start_api_refresh
         )
         self.api_refresh_button.place(x=0, y=0)
         ttk.Button(hero, text="API 처리 내역", command=self.show_api_history).place(x=0, y=37)
         ttk.Button(hero, text="데이터 · API 설정", command=self.toggle_settings).place(relx=1, x=0, y=0, anchor="ne")
+        ttk.Button(hero, text="통계 대시보드", style="Accent.TButton", command=self.show_dashboard).place(
+            relx=1, y=37, anchor="ne"
+        )
+
+    def show_dashboard(self):
+        if self.dashboard is not None and self.dashboard.window.winfo_exists():
+            self.dashboard.window.lift()
+            return
+        self.dashboard = TradeDashboard(
+            self.root, GWANGJU_DISTRICTS.values(), load_dashboard_data, on_open_trade=self.open_detail,
+        )
 
     def toggle_settings(self):
         if self.settings_frame.winfo_ismapped():
@@ -1372,9 +1452,10 @@ class GwangjuTradeSearchApp:
         self.combo_apt_keyword.pack(side="left", padx=5)
         self.combo_apt_keyword.bind("<<ComboboxSelected>>", self.on_select_apt_name)
 
-        ttk.Button(frame, text="아파트목록 생성", command=self.build_apt_name_filter).pack(side="left", padx=5)
+        if not self.manage_api:
+            ttk.Button(frame, text="아파트목록 생성", command=self.build_apt_name_filter).pack(side="left", padx=5)
 
-        ttk.Button(frame, text="자동 단지검색", command=self.auto_select_apartment_name).pack(side="left", padx=5)
+            ttk.Button(frame, text="자동 단지검색", command=self.auto_select_apartment_name).pack(side="left", padx=5)
 
         frame = ttk.Frame(card)
         frame.pack(fill="x", pady=(4, 0))
@@ -1540,14 +1621,20 @@ class GwangjuTradeSearchApp:
             return
         service_key = self.entry_api_key.get().strip()
         if not service_key:
-            if not self.settings_frame.winfo_ismapped():
-                self.toggle_settings()
-            self.entry_api_key.focus_set()
-            self.write_detail("데이터 · API 설정에서 승인된 API 서비스키를 입력하세요.")
+            if self.manage_api:
+                self.manage_api()
+            else:
+                if not self.settings_frame.winfo_ismapped():
+                    self.toggle_settings()
+                self.entry_api_key.focus_set()
+            self.write_detail("API 관리에서 승인된 실거래가 API 키를 입력하세요.")
             return
 
         self.cache_refresh_running = True
-        self.api_refresh_button.configure(text="API 갱신 중…")
+        if hasattr(self, "api_refresh_button"):
+            self.api_refresh_button.configure(text="API 갱신 중…")
+        if self.on_api_state:
+            self.on_api_state("running", "API 자료 갱신 중 · 저장된 통계를 먼저 표시합니다.")
         self.write_detail("국토교통부 API에서 광주 5개 구의 누락·최근 거래월을 갱신하고 있습니다.")
         self.record_api_history("광주 5개 구 API 갱신 시작")
         outcome = SimpleQueue()
@@ -1578,7 +1665,8 @@ class GwangjuTradeSearchApp:
             self.record_api_history(result)
 
         self.cache_refresh_running = False
-        self.api_refresh_button.configure(text="API 자료 갱신")
+        if hasattr(self, "api_refresh_button"):
+            self.api_refresh_button.configure(text="API 자료 갱신")
         self.refresh_api_usage_label()
         if status == "done":
             self.record_api_history(f"API 갱신 완료 · 지역·거래월 {result}개 처리")
@@ -1589,6 +1677,9 @@ class GwangjuTradeSearchApp:
         else:
             self.record_api_history(f"API 갱신 중단 · {result}")
             self.write_detail("API 자료 갱신이 중단되었습니다. API 처리 내역을 확인하세요.")
+        if self.on_api_state:
+            summary = f"API 갱신 완료 · 지역·월 {result}개 확인" if status == "done" else "API 갱신 중단 · API 관리에서 내역 확인"
+            self.on_api_state(status, summary)
 
     def api_refresh_in_progress(self):
         if not self.cache_refresh_running:
@@ -1832,10 +1923,10 @@ class GwangjuTradeSearchApp:
 
         service_key = self.entry_api_key.get().strip()
         if not service_key:
-            messagebox.showwarning(
-                "확인",
-                "국토교통부 실거래가 API 서비스키를 입력하십시오."
-            )
+            if self.manage_api:
+                self.manage_api()
+            else:
+                messagebox.showwarning("확인", "국토교통부 실거래가 API 서비스키를 입력하십시오.")
             return
 
         # 서비스키는 한 번 입력하면 계속 사용할 수 있도록 자동 저장한다.
@@ -2049,76 +2140,91 @@ class GwangjuTradeSearchApp:
         if not selection or not self.selected_address or self.filtered_trade_df.empty:
             messagebox.showinfo("단지 기본정보", "실거래 결과에서 아파트를 먼저 선택하세요.")
             return
+        row = self.filtered_trade_df.loc[int(selection[0])]
+        address = self.selected_address.copy()
+        if self.open_detail:
+            self.open_detail(row.to_dict(), address=address)
+        else:
+            self.request_complex_master(row, address)
+
+    def request_complex_master(self, row, address, *, refresh=False):
         if self.complex_info_button.instate(["disabled"]):
             return
-        list_key, basic_key = get_apartment_service_keys(self.entry_api_key.get().strip())
-        if not list_key or not basic_key:
-            self.show_apartment_api_settings()
-            return
-
-        row = self.filtered_trade_df.loc[int(selection[0])]
         name = row["아파트명"]
-        address = self.selected_address.copy()
-        district = require_gwangju_district(address["law_dong_cd"][:5])
-        parcel = row.get("지번", "")
+        list_key, basic_key = get_apartment_service_keys(self.entry_api_key.get().strip())
         self.complex_info_button.state(["disabled"])
-        self.record_api_history(f"{name} | 공동주택 기본정보 조회")
-        self.write_detail(f"{name}의 공동주택 기본정보를 조회하고 있습니다.")
+        self.write_detail(f"{name}의 단지 마스터를 확인하고 있습니다.")
         outcome = SimpleQueue()
 
         def fetch():
             try:
-                result = find_complex_info(
-                    list_key, district, name, address, parcel, basic_service_key=basic_key,
-                )
-                outcome.put((True, result))
-            except ComplexInfoError as exc:
+                detail = read_complex_master(row, address, list_key, basic_key, refresh=refresh)
+                outcome.put((True, detail))
+            except (ComplexInfoError, sqlite3.Error, OSError) as exc:
                 outcome.put((False, str(exc)))
             except Exception:
-                outcome.put((False, "공동주택 기본정보를 처리하는 중 오류가 발생했습니다."))
+                outcome.put((False, "단지 마스터를 처리하는 중 오류가 발생했습니다."))
 
         Thread(target=fetch, daemon=True).start()
-        self.root.after(100, self.finish_complex_info, outcome, name)
+        self.root.after(100, self.finish_complex_info, outcome, row, address)
 
-    def finish_complex_info(self, outcome, name):
+    def finish_complex_info(self, outcome, row, address):
         try:
             success, result = outcome.get_nowait()
         except Empty:
-            self.root.after(100, self.finish_complex_info, outcome, name)
+            self.root.after(100, self.finish_complex_info, outcome, row, address)
             return
 
         self.complex_info_button.state(["!disabled"])
+        name = row["아파트명"]
         if not success:
             self.record_api_history(f"{name} | {result}")
             self.write_detail(f"{name} · {result}")
             messagebox.showwarning("단지 기본정보", result)
             return
 
-        self.write_detail(f"{result.name} · 공동주택 기본정보 조회 완료")
-        self.record_api_history(f"{result.name} | 단지 기본정보 조회 완료 ({result.code})")
-        if result.parking_error:
-            self.record_api_history(f"{result.name} | {result.parking_error}")
+        profile = result.profile
+        status = "저장된 단지 기본정보" if result.cached else "API 조회 후 마스터 저장" if profile else "실거래 기반 면적만 확인"
+        self.write_detail(f"{name} · {status}")
+        self.record_api_history(f"{name} | {status}")
+        if result.error or (profile and profile.parking_error):
+            self.record_api_history(f"{name} | {result.error or profile.parking_error}")
 
         window = tk.Toplevel(self.root)
         window.title("단지 기본정보")
         window.transient(self.root)
         frame = ttk.Frame(window, padding=18)
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=result.name, font=("맑은 고딕", 15, "bold")).pack(anchor="w")
-        ttk.Label(frame, text=result.address, wraplength=440).pack(anchor="w", pady=(3, 12))
-        fields = (
-            ("세대수", result.households, "세대"),
-            ("동수", result.buildings, "동"),
-            ("사용승인일", result.approval_date, ""),
-            ("난방방식", result.heating, ""),
-            ("주차대수", result.parking, "대"),
-        )
-        for label, value, unit in fields:
-            text = f"{value:,}{unit}" if isinstance(value, int) else value or "정보 없음"
-            ttk.Label(frame, text=f"{label}   {text}").pack(anchor="w", pady=2)
-        if result.parking_error:
-            ttk.Label(frame, text=result.parking_error, wraplength=440).pack(anchor="w", pady=(4, 0))
-        ttk.Label(frame, text=f"국토교통부 공동주택 정보 · {result.code}").pack(anchor="w", pady=(12, 0))
+        ttk.Label(frame, text=profile.name if profile else name, font=("맑은 고딕", 15, "bold")).pack(anchor="w")
+        location = profile.address if profile else address.get("road_addr", "")
+        ttk.Label(frame, text=location, wraplength=440).pack(anchor="w", pady=(3, 10))
+        if profile:
+            fields = (
+                ("세대수", profile.households, "세대"),
+                ("동수", profile.buildings, "동"),
+                ("사용승인일", profile.approval_date, ""),
+                ("난방방식", profile.heating, ""),
+                ("주차대수", profile.parking, "대"),
+            )
+            for label, value, unit in fields:
+                text = f"{value:,}{unit}" if isinstance(value, int) else value or "정보 없음"
+                ttk.Label(frame, text=f"{label}   {text}").pack(anchor="w", pady=2)
+            ttk.Label(frame, text=f"국토교통부 공동주택 정보 · {profile.code} · 저장 {result.saved_at}").pack(
+                anchor="w", pady=(8, 3)
+            )
+        warning = result.error or (profile.parking_error if profile else "")
+        if warning:
+            ttk.Label(frame, text=warning, wraplength=440).pack(anchor="w", pady=(3, 7))
+        ttk.Label(frame, text="실거래에서 확인된 전용면적", font=("맑은 고딕", 10, "bold")).pack(anchor="w", pady=(6, 3))
+        areas = " · ".join(f"{area}㎡" for area in result.areas) if result.areas else "확인된 면적이 없습니다."
+        ttk.Label(frame, text=areas, wraplength=440).pack(anchor="w")
+        ttk.Label(frame, text="출처 · 2025년 이후 로컬 거래 캐시").pack(anchor="w", pady=(4, 0))
+
+        def refresh():
+            window.destroy()
+            self.request_complex_master(row, address, refresh=True)
+
+        ttk.Button(frame, text="기본정보 다시 받기", command=refresh).pack(anchor="e", pady=(12, 0))
 
     def save_trade_excel(self):
         if self.filtered_trade_df is None or self.filtered_trade_df.empty:
@@ -2147,6 +2253,300 @@ class GwangjuTradeSearchApp:
     def write_detail(self, text: str):
         self.txt_detail.delete("1.0", tk.END)
         self.txt_detail.insert(tk.END, text)
+
+
+def resolve_dashboard_address(record, district):
+    if not Path(DB_FILE).is_file():
+        return None
+    road = complex_value(record.get("도로명"))
+    number = complex_value(record.get("도로명본번"))
+    sub = normalize_number(record.get("도로명부번")) or "0"
+    name = normalize_apartment_name(record.get("아파트명"))
+    dong = complex_value(record.get("법정동"))
+    parcel = complex_value(record.get("지번"))
+    if road and number:
+        with closing(sqlite3.connect(DB_FILE)) as conn:
+            conn.row_factory = sqlite3.Row
+            addresses = [dict(row) for row in conn.execute(
+                "SELECT * FROM road_address WHERE road_name = ? "
+                "AND CAST(building_main_no AS INTEGER) = CAST(? AS INTEGER) "
+                "AND CAST(building_sub_no AS INTEGER) = CAST(? AS INTEGER) "
+                "AND (? = '' OR law_dong_name = ?)",
+                (road, normalize_number(number), sub, dong, dong),
+            )]
+    elif name and parcel:
+        # Apartment names containing a block number must bypass the road-number parser.
+        with closing(sqlite3.connect(DB_FILE)) as conn:
+            conn.row_factory = sqlite3.Row
+            addresses = [dict(row) for row in conn.execute(
+                "SELECT * FROM road_address WHERE instr(lower(search_text), ?) > 0 "
+                "AND (? = '' OR law_dong_name = ?)",
+                (name, dong, dong),
+            )]
+    else:
+        return None
+    candidates = {}
+    for item in addresses:
+        if not item or current_district_code(item["law_dong_cd"][:5]) != district:
+            continue
+        if dong and item.get("law_dong_name") != dong:
+            continue
+        if road and number:
+            if (item["road_name"], normalize_number(item["building_main_no"]), normalize_number(item["building_sub_no"]) or "0") != (
+                road, normalize_number(number), sub,
+            ):
+                continue
+        else:
+            if not parcel or normalize_apartment_name(extract_apartment_name_from_building_address(item)) != name:
+                continue
+            raw = (item.get("raw_line") or "").split("|")
+            if len(raw) < 8:
+                continue
+            expected = normalize_number(raw[6])
+            lot_sub = normalize_number(raw[7])
+            if lot_sub and lot_sub != "0":
+                expected += "-" + lot_sub
+            if expected != parcel:
+                continue
+        key = (item["road_name"], normalize_number(item["building_main_no"]),
+               normalize_number(item["building_sub_no"]) or "0")
+        candidates[key] = item
+    return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def find_catalog_addresses(keyword, catalog):
+    if not keyword or not Path(DB_FILE).is_file():
+        return {}
+    by_location = {}
+    for card in catalog:
+        district, dong, name, parcel = card.key
+        by_location.setdefault((district, dong, normalize_apartment_name(name), parcel), []).append(card.key)
+
+    matches = {}
+    seen = set()
+    for row in search_local_road_address(keyword, limit=160):
+        location = tuple(row[3:8])
+        if location in seen:
+            continue
+        seen.add(location)
+        address = get_address_by_id(row[0])
+        if not address:
+            continue
+        raw = (address.get("raw_line") or "").split("|")
+        if len(raw) < 8:
+            continue
+        lot = normalize_number(raw[6])
+        sublot = normalize_number(raw[7])
+        if sublot and sublot != "0":
+            lot += "-" + sublot
+        identity = (
+            address.get("sigungu"), address.get("law_dong_name"),
+            normalize_apartment_name(extract_apartment_name_from_building_address(address)), lot,
+        )
+        for key in by_location.get(identity, ()):
+            matches[key] = f"{key[0]} {address['road_name']} {address['building_main_no']}"
+            sub = normalize_number(address.get("building_sub_no"))
+            if sub and sub != "0":
+                matches[key] += "-" + sub
+    return matches
+
+
+class DashboardApplication:
+    def __init__(self, root, *, auto_refresh=True):
+        self.root = root
+        self.search_window = tk.Toplevel(root)
+        self.search_window.withdraw()
+        self.search_window.protocol("WM_DELETE_WINDOW", self.search_window.withdraw)
+        self.search = GwangjuTradeSearchApp(
+            self.search_window, manage_api=self.show_api, open_detail=self.show_detail,
+            on_api_state=self.on_api_state, auto_refresh=False,
+        )
+        self.search_window.title("주소·실거래 검색")
+        self.api_status = "저장된 거래를 표시합니다."
+        self.api_refresh_control = None
+        self.catalog_window = None
+        self.last_detail = None
+        self.home = TradeDashboard(
+            root, GWANGJU_DISTRICTS.values(), load_dashboard_data, main=True,
+            actions=(("검색", self.show_search), ("API 관리", self.show_api)), on_open_trade=self.show_detail,
+        )
+        if not self.search.entry_api_key.get().strip():
+            self.api_status = "API 관리에서 실거래가 키를 저장하면 실행 시 갱신됩니다."
+        self.home.api_status.configure(text=self.api_status)
+        if auto_refresh and self.search.entry_api_key.get().strip():
+            root.after(150, self.search.start_api_refresh)
+
+    def show_search(self):
+        if self.catalog_window is not None and self.catalog_window.window.winfo_exists():
+            self.catalog_window.window.lift()
+            self.catalog_window.keyword.focus_set()
+            return
+        self.catalog_window = ApartmentSearch(
+            self.root, self.home.rows, GWANGJU_DISTRICTS.values(),
+            lambda query: find_catalog_addresses(query, self.catalog_window.catalog),
+            lambda record: self.show_detail(record, all_months=True), self.show_legacy_search,
+        )
+
+    def show_legacy_search(self):
+        self.search_window.deiconify()
+        self.search_window.lift()
+        self.search.entry_keyword.focus_set()
+
+    def on_api_state(self, state, text):
+        self.api_status = text
+        self.home.api_status.configure(text=text)
+        if self.api_refresh_control is not None and self.api_refresh_control.winfo_exists():
+            self.api_refresh_control.state(["disabled" if state == "running" else "!disabled"])
+            self.api_status_label.configure(text=text)
+        if state != "running":
+            self.home.reload()
+            if self.catalog_window is not None and self.catalog_window.window.winfo_exists():
+                self.catalog_window.update_catalog(self.home.rows)
+
+    def show_api(self):
+        app = self.search
+        if app.api_log_window is not None and app.api_log_window.winfo_exists():
+            app.api_log_window.lift()
+            return
+        window = tk.Toplevel(self.root)
+        app.api_log_window = window
+        window.title("API 관리")
+        window.transient(self.root)
+        window.geometry("790x480")
+        panel = ttk.Frame(window, padding=14)
+        panel.pack(fill="both", expand=True)
+        settings = load_saved_config()
+        entries = {}
+        form = ttk.Frame(panel)
+        form.pack(fill="x", pady=(0, 8))
+        form.columnconfigure(1, weight=1)
+        for row, (key, label) in enumerate((
+            ("molit_service_key", "실거래가 API 키"),
+            ("apartment_list_service_key", "공동주택 목록 API 키"),
+            ("apartment_basic_service_key", "공동주택 기본·상세 API 키"),
+        )):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=3)
+            entry = ttk.Entry(form, show="*")
+            entry.insert(0, settings.get(key) or "")
+            entry.grid(row=row, column=1, sticky="ew", pady=3)
+            entries[key] = entry
+
+        def save():
+            if app.cache_refresh_running:
+                self.api_status_label.configure(text="현재 API 갱신이 끝난 뒤 키를 저장하세요.")
+                return
+            config = load_saved_config()
+            config.update({key: entry.get().strip() for key, entry in entries.items()})
+            try:
+                save_config(config)
+            except OSError:
+                self.api_status_label.configure(text="API 키를 로컬 파일에 저장하지 못했습니다.")
+                return
+            app.entry_api_key.delete(0, tk.END)
+            app.entry_api_key.insert(0, config["molit_service_key"])
+            self.api_status_label.configure(text="API 키 저장 완료")
+            self.home.api_status.configure(text="API 키 저장 완료")
+
+        controls = ttk.Frame(panel)
+        controls.pack(fill="x", pady=(0, 9))
+        ttk.Button(controls, text="키 저장", command=save).pack(side="left", padx=(0, 7))
+        self.api_refresh_control = ttk.Button(controls, text="자료 갱신", style="Accent.TButton", command=app.start_api_refresh)
+        self.api_refresh_control.pack(side="left")
+        if self.last_detail and self.last_detail[0].window.winfo_exists():
+            ttk.Button(
+                controls, text="선택 단지 기본정보 갱신",
+                command=lambda: self.load_detail_master(*self.last_detail, refresh=True),
+            ).pack(side="left", padx=(7, 0))
+        if app.cache_refresh_running:
+            self.api_refresh_control.state(["disabled"])
+        self.api_status_label = ttk.Label(panel, text=self.api_status, wraplength=720)
+        self.api_status_label.pack(anchor="w", pady=(0, 6))
+        ttk.Label(panel, text="API 처리 내역").pack(anchor="w", pady=(0, 3))
+        logs = ttk.Frame(panel)
+        logs.pack(fill="both", expand=True)
+        app.api_log_text = tk.Text(logs, wrap="word", height=9, font=("맑은 고딕", 10))
+        scroll = ttk.Scrollbar(logs, orient="vertical", command=app.api_log_text.yview)
+        app.api_log_text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        app.api_log_text.pack(side="left", fill="both", expand=True)
+        app.render_api_history()
+
+    def show_detail(self, record, dashboard=None, *, address=None, all_months=False):
+        source = dashboard or self.home
+        record = record.copy()
+        if address:
+            code = require_gwangju_district(address["law_dong_cd"][:5])
+            record["자치구"] = GWANGJU_DISTRICTS[code]
+        else:
+            code = next(code for code, name in GWANGJU_DISTRICTS.items() if name == record.get("자치구"))
+        key = tuple(complex_value(record.get(field)) for field in COMPLEX_FIELDS)
+        if not key[2]:
+            return
+        detail = TradeDashboard(
+            self.root, GWANGJU_DISTRICTS.values(), lambda: (self.home.rows, self.home.coverage),
+            apartment=key, area=area_key(record.get("전용면적")) or ALL_AREAS,
+            period=None if all_months else (source.start.get(), source.end.get()),
+        )
+        detail.window.lift()
+        self.last_detail = (detail, record, address, code)
+        detail.master_retry.configure(command=lambda: self.load_detail_master(detail, record, address, code, refresh=True))
+        self.load_detail_master(*self.last_detail)
+        return detail
+
+    def load_detail_master(self, detail, record, address, code, *, refresh=False):
+        if not detail.window.winfo_exists():
+            return
+        detail.master_retry.state(["disabled"])
+        detail.master_label.configure(text="단지 기본정보를 확인하고 있습니다…")
+        keys = get_apartment_service_keys(self.search.entry_api_key.get().strip())
+        outcome = SimpleQueue()
+
+        def load():
+            road_address = ""
+            try:
+                verified = (resolve_dashboard_address(record, code) if refresh or not address else None) or address
+                if verified:
+                    road_address = verified.get("road_addr", "")
+                else:
+                    # Directory lookup can verify the official lot even if the local road DB has no match.
+                    dong = complex_value(record.get("법정동"))
+                    parcel = complex_value(record.get("지번"))
+                    road = complex_value(record.get("도로명"))
+                    number = normalize_number(record.get("도로명본번"))
+                    if not (dong and re.fullmatch(r"\d+(?:-\d+)?", parcel)) and not (road and number):
+                        raise ComplexInfoError("단지와 대조할 도로명주소 또는 법정동·지번이 거래 자료에 없습니다.")
+                    verified = {
+                        "law_dong_cd": code, "law_dong_name": dong,
+                        "building_name": record["아파트명"],
+                        "road_name": road if road and number else "",
+                        "building_main_no": number if road else "",
+                        "building_sub_no": normalize_number(record.get("도로명부번")) or "0",
+                    }
+                result = read_complex_master(record, verified, *keys, refresh=refresh)
+                outcome.put((result, "", road_address))
+            except (ComplexInfoError, sqlite3.Error, OSError) as exc:
+                outcome.put((None, str(exc), road_address))
+            except Exception:
+                outcome.put((None, "단지 기본정보를 확인하는 중 오류가 발생했습니다.", ""))
+
+        def display():
+            if not detail.window.winfo_exists():
+                return
+            try:
+                master, error, road = outcome.get_nowait()
+            except Empty:
+                self.root.after(100, display)
+                return
+            detail.show_master(master, error, road or (address or {}).get("road_addr", ""))
+            status = error or (master.error if master else "")
+            if status:
+                self.search.record_api_history(f"{record['아파트명']} | {status}")
+            elif master and master.profile:
+                source = "로컬 마스터" if master.cached else "공동주택 API"
+                self.search.record_api_history(f"{record['아파트명']} | 기본정보 확인 · {source}")
+
+        Thread(target=load, daemon=True).start()
+        self.root.after(100, display)
 
 
 def fetch_molit_month(service_key: str, lawd_cd: str, month: str, report=None):
@@ -2266,5 +2666,5 @@ if __name__ == "__main__":
         output = args.output or Path(f"광주_아파트매매_{args.api_day:%Y%m%d}_API.csv")
         raise SystemExit(run_api_day(args.api_day, output))
     root = tk.Tk()
-    app = GwangjuTradeSearchApp(root)
+    app = DashboardApplication(root)
     root.mainloop()

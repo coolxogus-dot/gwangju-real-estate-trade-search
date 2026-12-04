@@ -28,7 +28,7 @@ class ApartmentComplexInfoTest(unittest.TestCase):
         info = [
             response({"item": dict(same_name, kaptCode="A1", doroJuso="서구 상무대로1147번길 160")}),
             response({"item": dict(same_name, kaptCode="A2", doroJuso="서구 상무대로1147번길 16 (농성동)",
-                kaptdaCnt=111, kaptDongCnt=3, kaptUsedate="20190901", codeHeatNm="개별난방")}),
+                kaptdaCnt=111.0, kaptDongCnt=3, kaptUsedate="20190901", codeHeatNm="개별난방")}),
             response({"item": {"kaptCode": "A2", "kaptdPcnt": 5, "kaptdPcntu": 100}}),
         ]
         with patch.object(complex_info.requests, "get", side_effect=listed + info) as send:
@@ -52,6 +52,16 @@ class ApartmentComplexInfoTest(unittest.TestCase):
         self.assertFalse(complex_info.matches_road("서구 상무대로1147번길 160", "상무대로1147번길", "16", "0"))
         self.assertFalse(complex_info.matches_road("서구 상무대로1147번길 16-1", "상무대로1147번길", "16", "0"))
         self.assertTrue(complex_info.matches_road("서구 상무대로1147번길 16-1 (농성동)", "상무대로1147번길", "16", "1"))
+
+    def test_trade_lot_verifies_official_profile_without_local_road_address(self):
+        info = {"kaptAddr": "광주광역시 서구 화정동 1612-1", "doroJuso": "광주광역시 서구 화운로 24"}
+        address = {"law_dong_name": "화정동"}
+        self.assertTrue(complex_info._matches_address(info, address, "1612-1"))
+        self.assertFalse(complex_info._matches_address(info, address, "1612"))
+        self.assertFalse(complex_info._matches_address(info, {"law_dong_name": "농성동"}, "1612-1"))
+        self.assertFalse(complex_info._matches_address(
+            info, {**address, "road_name": "화운로", "building_main_no": "94"}, "1612-1",
+        ))
 
 
     def test_save_separate_keys_and_preserve_trade_settings(self):

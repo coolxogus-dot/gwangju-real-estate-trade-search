@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="광주 도로명주소에서 국토교통부 아파트 매매 신고자료를 조회하는 데스크톱 프로젝트">
-  <title>광주 아파트 실거래가 검색</title>
+  <meta name="description" content="광주 5개 구 아파트 매매 검색, 월별 통계와 단지 기본정보를 제공하는 Windows 앱">
+  <title>광주 아파트 실거래가 검색과 통계</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,25 +18,32 @@
   <section class="hero">
     <div class="wrap">
       <p class="eyebrow">Python 데스크톱 프로젝트</p>
-      <h1>광주 아파트<br>실거래가 검색</h1>
-      <p class="intro">도로명주소를 선택하면 국토교통부 아파트 매매 신고자료를 찾아 단지별로 확인하고 엑셀로 저장할 수 있습니다.</p>
+      <h1>광주 아파트<br>실거래가 검색과 통계</h1>
+      <p class="intro">광주 5개 구의 2025년 이후 아파트 매매를 비교하세요. 거래량 순위나 검색 결과에서 단지를 열고, 전용면적별 가격 추이와 공동주택 기본정보를 확인할 수 있습니다.</p>
       <a class="button" href="#demo">실행 화면 보기</a>
       <a class="button" href="https://github.com/coolxogus-dot/gwangju-real-estate-trade-search">GitHub 소스 보기</a>
     </div>
   </section>
   <section class="wrap block" id="workflow">
-    <h2>주소 입력부터 엑셀 저장까지</h2>
-    <p>공공데이터 API는 지역코드와 계약년월을 요구합니다. 앱은 선택한 주소에서 지역코드를 얻고 조회할 월을 구성합니다.</p>
+    <h2>거래 통계에서 단지 상세까지</h2>
     <ol class="steps">
-      <li><strong>주소 검색</strong><span>건물정보 TXT를 SQLite에 넣고 도로명·건물번호로 검색합니다.</span></li>
-      <li><strong>월별 조회</strong><span>지역코드와 계약년월별로 저장된 응답을 재사용합니다.</span></li>
-      <li><strong>결과 정리</strong><span>XML을 표로 변환하고 선택한 주소나 단지로 필터링해 저장합니다.</span></li>
+      <li><strong>거래 추이와 단지 순위</strong><span>자치구를 복수 선택하고 기간을 지정하면 월별 추이, 유효거래 상위 10개 단지, 자치구 비교가 갱신됩니다.</span></li>
+      <li><strong>전용면적별 상세</strong><span>순위나 검색에서 단지를 열면 실거래 전용면적별 차트와 세대수, 동수, 사용승인일, 주차, 난방을 확인할 수 있습니다.</span></li>
+      <li><strong>캐시 갱신과 엑셀 저장</strong><span>API 관리에서 자동·수동 수집 내역을 확인합니다. 주소·거래 조회에서 필터링된 결과를 엑셀로 저장합니다.</span></li>
     </ol>
   </section>
   <section class="demo block" id="demo">
     <div class="wrap">
       <h2>오프라인 시연</h2>
-      <p>합성 주소 ‘시연로 10’과 거래 2건으로 조회 흐름을 재현했습니다.</p>
+      <p>아래 화면의 주소, 거래 및 단지 기본정보는 모두 합성 자료입니다. 월별 추이와 순위표의 거래 건수에서는 해제 거래를 제외합니다.</p>
+      <figure>
+        <a href="screenshots/04-dashboard.png"><img src="screenshots/04-dashboard.png" alt="광주 5개 구 체크박스와 월별 차트, 상위 10개 단지, 자치구 비교가 있는 합성 대시보드" width="1220" height="820"></a>
+        <figcaption>통계 대시보드. 차트에 마우스를 올리면 월, 거래 건수, 평균 거래금액이 함께 표시됩니다.</figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/05-complex-detail.png"><img src="screenshots/05-complex-detail.png" alt="합성 시연아파트의 단지 기본정보 카드 및 전용면적별 월별 거래 추이" width="1220" height="860" loading="lazy"></a>
+        <figcaption>단지 상세. 면적 버튼으로 통계를 좁히고, 작은 창에서는 스크롤로 거래표까지 확인합니다.</figcaption>
+      </figure>
       <figure>
         <a href="screenshots/03-trades.png"><img src="screenshots/03-trades.png" alt="시연로 10을 선택하고 시연아파트 합성 거래 2건을 조회한 데스크톱 화면" width="1400" height="850"></a>
         <figcaption><a href="screenshots/01-app.png">초기 화면</a> · <a href="screenshots/02-address.png">주소 검색 결과</a> · <a href="screenshots/03-trades.png">거래 조회 원본 이미지</a></figcaption>
@@ -55,9 +62,8 @@
   </section>
   <section class="wrap block" id="validation">
     <h2>검증 기록</h2>
-    <p>오프라인 시연에서 주소 적재·검색, XML 변환, 주소 필터, 월별 캐시, API 호출 횟수, 취소 표시와 엑셀 저장을 확인했습니다.</p>
-    <h3>구현에서 배운 점</h3>
-    <p>지역코드와 계약년월을 캐시 키로 삼으면 같은 조회를 반복할 때 API 요청을 줄일 수 있습니다. 응답에 도로명이 없으면 주소 일치 여부를 단지명·지번으로 보완해야 합니다.</p>
+    <p>회귀 테스트 29개와 오프라인 검증을 통과했습니다. 오프라인 시연에서는 주소 검색과 엑셀 저장에 더해, 자치구 순위에서 단지 상세로 이동하고 정해진 전용면적의 차트와 합성 기본정보를 표시하는 과정을 확인했습니다.</p>
+    <p><a href="https://github.com/coolxogus-dot/gwangju-real-estate-trade-search/blob/main/%EC%A0%9C%EC%B6%9C_%EC%A6%9D%EB%B9%99.md">평가 항목별 증빙과 재현 방법</a></p>
   </section>
 </main>
 <footer><div class="wrap"><a href="https://www.data.go.kr/data/15126469/openapi.do">국토교통부 아파트 매매 실거래가 자료</a> · <a href="https://business.juso.go.kr/jst/jstAddressDownload?menu=7">주소정보 제공</a></div></footer>
