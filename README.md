@@ -2,7 +2,7 @@
 
 [GitHub Pages 소개](https://coolxogus-dot.github.io/gwangju-real-estate-trade-search/)
 
-[Windows 64비트 배포 ZIP](https://github.com/coolxogus-dot/gwangju-real-estate-trade-search/releases/download/v1.0.0-windows/GwangjuRealPrice-Windows64.zip)을 모두 압축 해제하고 `GwangjuRealPrice.exe`를 실행하세요. 인터넷 없이 시연하려면 함께 제공되는 `오프라인_데모.bat`를 실행하세요.
+[Windows 64비트 배포 ZIP](https://github.com/coolxogus-dot/gwangju-real-estate-trade-search/releases/download/v1.0.1-windows/GwangjuRealPrice-Windows64-v1.0.1.zip)을 모두 압축 해제하고 `GwangjuRealPrice.exe`를 실행하세요. 인터넷 없이 시연하려면 함께 제공되는 `오프라인_데모.bat`를 실행하세요.
 
 광주광역시 도로명주소를 검색하면 선택한 주소의 법정동코드에서 조회용 지역코드(LAWD_CD)를 추출합니다. 국토교통부 아파트 매매 신고자료를 조회해 단지별로 확인하고 Excel로 저장할 수 있는 Windows 데스크톱 앱입니다.
 
