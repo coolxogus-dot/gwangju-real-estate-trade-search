@@ -5,7 +5,7 @@ import sqlite3
 import requests
 import pandas as pd
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 from datetime import date, datetime
 from urllib.parse import unquote
 import xml.etree.ElementTree as ET
@@ -20,7 +20,7 @@ from threading import Thread
 
 
 from apartment_complex_info import ComplexInfoError, find_complex_info
-from apartment_master import ApartmentMaster, area_key, area_values, master_identity
+from apartment_master import ApartmentMaster, MasterResult, area_key, area_values, master_identity, trade_complex_reference
 from trade_dashboard import ALL_AREAS, COMPLEX_FIELDS, TradeDashboard, complex_value
 from apartment_search import ApartmentSearch
 
@@ -226,6 +226,8 @@ def init_trade_cache_db():
 
     cur.execute("CREATE TABLE IF NOT EXISTS apartment_trade_snapshot AS SELECT * FROM apartment_trade WHERE 0")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_trade_snapshot_month ON apartment_trade_snapshot(lawd_cd, deal_ymd)")
+    cur.execute("CREATE TABLE IF NOT EXISTS apartment_trade_excel AS SELECT * FROM apartment_trade WHERE 0")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_trade_excel_month ON apartment_trade_excel(lawd_cd, deal_ymd)")
 
     cur.execute("""CREATE INDEX IF NOT EXISTS idx_trade_complex_area
                    ON apartment_trade(lawd_cd, law_dong, apt_name, jibun, exclu_area)""")
@@ -247,8 +249,10 @@ def is_trade_month_cached(lawd_cd: str, deal_ymd: str) -> bool:
                    SELECT 1 FROM apartment_trade_snapshot WHERE lawd_cd = ? AND deal_ymd = ?
                    UNION ALL
                    SELECT 1 FROM apartment_trade WHERE lawd_cd = ? AND deal_ymd = ?
+                   UNION ALL
+                   SELECT 1 FROM apartment_trade_excel WHERE lawd_cd = ? AND deal_ymd = ?
                )""",
-            (current, deal_ymd, current, deal_ymd, LEGACY_DISTRICTS[current], deal_ymd),
+            (current, deal_ymd, current, deal_ymd, LEGACY_DISTRICTS[current], deal_ymd, current, deal_ymd),
         ).fetchone()[0] == 1
 
 
@@ -290,7 +294,7 @@ def save_trade_month_cache(lawd_cd: str, deal_ymd: str, rows: list[dict], report
         if not std_df.empty:
             if is_snapshot:
                 # The complete API month is replaced atomically, preserving identical rows.
-                cur.execute("DELETE FROM apartment_trade_snapshot WHERE lawd_cd = ? AND deal_ymd = ?",
+                cur.execute(f"DELETE FROM {table} WHERE lawd_cd = ? AND deal_ymd = ?",
                             (lawd_cd, deal_ymd))
             insert_sql = f"""
                 INSERT INTO {table} (
@@ -369,10 +373,23 @@ def read_trade_cache(conn, lawd_cd: str, deal_ymd_list: list[str]) -> pd.DataFra
     placeholders = ",".join("(?)" for _ in deal_ymd_list)
     current = require_gwangju_district(lawd_cd)
     params = [*deal_ymd_list, current, current, LEGACY_DISTRICTS[current]]
+    has_excel = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'apartment_trade_excel'").fetchone()
+    excel_rows = """
+            SELECT e.*, -1 AS priority FROM apartment_trade_excel e
+              WHERE e.lawd_cd = ? AND e.deal_ymd IN (SELECT ym FROM months)
+                AND NOT EXISTS (
+                    SELECT 1 FROM trade_cache_month m WHERE m.lawd_cd = e.lawd_cd AND m.deal_ymd = e.deal_ymd
+                        AND m.row_count > 0 AND m.fetched_at > e.created_at
+                )
+            UNION ALL
+    """ if has_excel else ""
+    if has_excel:
+        params.insert(len(deal_ymd_list), current)
 
     query = f"""
         WITH months(ym) AS (VALUES {placeholders}),
         candidates AS (
+            {excel_rows}
             SELECT s.*, 0 AS priority FROM apartment_trade_snapshot s
               WHERE s.lawd_cd = ? AND s.deal_ymd IN (SELECT ym FROM months)
             UNION ALL
@@ -518,6 +535,27 @@ def refresh_trade_cache(service_key: str, district_codes=GWANGJU_DISTRICT_CODES,
             except Exception as exc:
                 raise RuntimeError(f"{district} / {ym} 갱신 실패 (앞서 저장한 대상 {completed}건)\n{exc}") from exc
             completed += 1
+    return completed
+
+
+def backfill_2025_trade_cache(service_key, report=None):
+    completed = 0
+    failures = []
+    for district, name in GWANGJU_DISTRICTS.items():
+        for month in range(1, 13):
+            ym = f"2025{month:02d}"
+            if is_trade_month_cached(district, ym):
+                continue
+            try:
+                rows = fetch_molit_month(service_key, district, ym, report=report)
+                save_trade_month_cache(district, ym, rows, report=report)
+                completed += 1
+            except Exception as exc:
+                failures.append(f"{name} {ym}")
+                if report:
+                    report(f"{name} {ym} 과거 자료 수집 실패 · {exc}")
+    if failures:
+        raise RuntimeError(f"2025년 월 자료 {completed}개 저장 · 실패 {', '.join(failures)}")
     return completed
 
 
@@ -1188,7 +1226,16 @@ def collect_complex_areas(district, name, address, parcel, selected_area):
     return area_values([selected_area, *matched["전용면적"].tolist()])
 
 
-def read_complex_master(row, address, list_key, basic_key, *, refresh=False):
+def trade_master_key(row, district):
+    dong = complex_value(row.get("법정동"))
+    parcel = complex_value(row.get("지번"))
+    name = complex_value(row.get("아파트명"))
+    if dong and name and re.fullmatch(r"\d+(?:-\d+)?", parcel):
+        return master_identity(district, name, {"law_dong_name": dong}, parcel)
+    return None
+
+
+def read_complex_master(row, address, list_key, basic_key, *, refresh=False, road_only=False):
     district = require_gwangju_district(address["law_dong_cd"][:5])
     name = row["아파트명"]
     parcel = complex_value(row.get("지번"))
@@ -1198,9 +1245,12 @@ def read_complex_master(row, address, list_key, basic_key, *, refresh=False):
     def fetch_profile():
         if not list_key or not basic_key:
             raise ComplexInfoError("API 관리에서 승인된 공동주택 키를 입력하세요.")
-        return find_complex_info(list_key, district, name, address, parcel, basic_service_key=basic_key)
+        return find_complex_info(list_key, district, name, address, parcel,
+                                 basic_service_key=basic_key, road_only=road_only)
 
-    return ApartmentMaster().lookup(identity, areas, fetch_profile, refresh=refresh)
+    alias = trade_master_key(row, district)
+    return ApartmentMaster().lookup(identity, areas, fetch_profile, refresh=refresh,
+                                    alias=alias if alias != identity else None)
 
 
 class GwangjuTradeSearchApp:
@@ -1616,7 +1666,7 @@ class GwangjuTradeSearchApp:
         self.api_log_text.pack(side="left", fill="both", expand=True)
         self.render_api_history()
 
-    def start_api_refresh(self):
+    def start_api_refresh(self, *, history=False):
         if self.api_refresh_in_progress():
             return
         service_key = self.entry_api_key.get().strip()
@@ -1635,8 +1685,9 @@ class GwangjuTradeSearchApp:
             self.api_refresh_button.configure(text="API 갱신 중…")
         if self.on_api_state:
             self.on_api_state("running", "API 자료 갱신 중 · 저장된 통계를 먼저 표시합니다.")
-        self.write_detail("국토교통부 API에서 광주 5개 구의 누락·최근 거래월을 갱신하고 있습니다.")
-        self.record_api_history("광주 5개 구 API 갱신 시작")
+        scope = "2025년 1~12월 누락 거래" if history else "누락·최근 거래월"
+        self.write_detail(f"국토교통부 API에서 광주 5개 구의 {scope} 자료를 갱신하고 있습니다.")
+        self.record_api_history(f"광주 5개 구 API 갱신 시작 · {scope}")
         outcome = SimpleQueue()
 
         def report(message):
@@ -1644,7 +1695,8 @@ class GwangjuTradeSearchApp:
 
         def refresh():
             try:
-                completed = refresh_trade_cache(service_key, report=report)
+                task = backfill_2025_trade_cache if history else refresh_trade_cache
+                completed = task(service_key, report=report)
             except Exception as exc:
                 outcome.put(("error", str(exc)))
             else:
@@ -2200,7 +2252,7 @@ class GwangjuTradeSearchApp:
         ttk.Label(frame, text=location, wraplength=440).pack(anchor="w", pady=(3, 10))
         if profile:
             fields = (
-                ("세대수", profile.households, "세대"),
+                ("세대수", profile.households or None, "세대"),
                 ("동수", profile.buildings, "동"),
                 ("사용승인일", profile.approval_date, ""),
                 ("난방방식", profile.heating, ""),
@@ -2314,6 +2366,43 @@ def resolve_dashboard_address(record, district):
     return next(iter(candidates.values())) if len(candidates) == 1 else None
 
 
+def resolve_entered_complex_address(record, district, query):
+    query = query.split("(", 1)[0].strip()
+    match = re.search(r"(?:^|\s)(\S+(?:로|길))\s*(\d+)(?:\s*-\s*(\d+))?$", query)
+    if not match:
+        raise ComplexInfoError("도로명과 건물번호를 입력하세요. 예: 금봉로 106")
+    districts = set(query[:match.start()].split()) & set(GWANGJU_DISTRICTS.values())
+    if districts and districts != {GWANGJU_DISTRICTS[district]}:
+        raise ComplexInfoError("입력 주소의 자치구가 선택한 단지와 다릅니다.")
+    road, number, sub = match.groups()
+    entered = (road, normalize_number(number), normalize_number(sub) or "0")
+    saved_road = (
+        complex_value(record.get("도로명")), normalize_number(record.get("도로명본번")),
+        normalize_number(record.get("도로명부번")) or "0",
+    )
+    address = resolve_dashboard_address(
+        {**record, "도로명": road, "도로명본번": number, "도로명부번": sub or "0"}, district,
+    )
+    if address:
+        raw = (address.get("raw_line") or "").split("|")
+        lot = normalize_number(raw[6]) if len(raw) >= 8 else ""
+        lot_sub = normalize_number(raw[7]) if len(raw) >= 8 else ""
+        if lot_sub not in ("", "0"):
+            lot += f"-{lot_sub}"
+        same_lot = bool(lot and lot == complex_value(record.get("지번")))
+        building_name = normalize_apartment_name(extract_apartment_name_from_building_address(address))
+        same_name = building_name == normalize_apartment_name(record.get("아파트명"))
+        if entered == saved_road or (same_lot and (same_name or not building_name)):
+            return address
+    if entered == saved_road and record.get("법정동"):
+        return {
+            "law_dong_cd": district, "law_dong_name": record["법정동"], "building_name": record["아파트명"],
+            "road_name": road, "building_main_no": entered[1], "building_sub_no": entered[2],
+            "road_addr": query,
+        }
+    raise ComplexInfoError("입력 주소가 선택한 단지의 거래 주소 또는 법정동·지번과 일치하지 않습니다.")
+
+
 def find_catalog_addresses(keyword, catalog):
     if not keyword or not Path(DB_FILE).is_file():
         return {}
@@ -2365,10 +2454,9 @@ class DashboardApplication:
         self.api_status = "저장된 거래를 표시합니다."
         self.api_refresh_control = None
         self.catalog_window = None
-        self.last_detail = None
         self.home = TradeDashboard(
             root, GWANGJU_DISTRICTS.values(), load_dashboard_data, main=True,
-            actions=(("검색", self.show_search), ("API 관리", self.show_api)), on_open_trade=self.show_detail,
+            actions=(("아파트 개별검색", self.show_search), ("API 관리", self.show_api)), on_open_trade=self.show_detail,
         )
         if not self.search.entry_api_key.get().strip():
             self.api_status = "API 관리에서 실거래가 키를 저장하면 실행 시 갱신됩니다."
@@ -2452,11 +2540,8 @@ class DashboardApplication:
         ttk.Button(controls, text="키 저장", command=save).pack(side="left", padx=(0, 7))
         self.api_refresh_control = ttk.Button(controls, text="자료 갱신", style="Accent.TButton", command=app.start_api_refresh)
         self.api_refresh_control.pack(side="left")
-        if self.last_detail and self.last_detail[0].window.winfo_exists():
-            ttk.Button(
-                controls, text="선택 단지 기본정보 갱신",
-                command=lambda: self.load_detail_master(*self.last_detail, refresh=True),
-            ).pack(side="left", padx=(7, 0))
+        ttk.Button(controls, text="2025년 누락 자료 받기",
+                   command=lambda: app.start_api_refresh(history=True)).pack(side="left", padx=8)
         if app.cache_refresh_running:
             self.api_refresh_control.state(["disabled"])
         self.api_status_label = ttk.Label(panel, text=self.api_status, wraplength=720)
@@ -2488,15 +2573,29 @@ class DashboardApplication:
             period=None if all_months else (source.start.get(), source.end.get()),
         )
         detail.window.lift()
-        self.last_detail = (detail, record, address, code)
         detail.master_retry.configure(command=lambda: self.load_detail_master(detail, record, address, code, refresh=True))
-        self.load_detail_master(*self.last_detail)
+        detail.master_road_search.configure(command=lambda: self.search_detail_road(detail, record, code))
+        self.load_detail_master(detail, record, address, code)
         return detail
 
-    def load_detail_master(self, detail, record, address, code, *, refresh=False):
+    def search_detail_road(self, detail, record, code):
+        current = detail.master_address.cget("text")
+        value = simpledialog.askstring(
+            "도로명주소로 기본정보 조회", "도로명과 건물번호를 입력하세요. 예: 금봉로 106",
+            initialvalue=current if current != "도로명주소 미확인" else "", parent=detail.window,
+        )
+        if value:
+            self.load_detail_master(detail, record, None, code, refresh=True, road_query=value)
+
+    def load_detail_master(self, detail, record, address, code, *, refresh=False, road_query=None):
         if not detail.window.winfo_exists():
             return
+        reference = trade_complex_reference(detail.apartment)
+        if reference:
+            detail.show_master(MasterResult(reference, (), True), reference=True)
+            return
         detail.master_retry.state(["disabled"])
+        detail.master_road_search.state(["disabled"])
         detail.master_label.configure(text="단지 기본정보를 확인하고 있습니다…")
         keys = get_apartment_service_keys(self.search.entry_api_key.get().strip())
         outcome = SimpleQueue()
@@ -2504,8 +2603,25 @@ class DashboardApplication:
         def load():
             road_address = ""
             try:
-                verified = (resolve_dashboard_address(record, code) if refresh or not address else None) or address
+                identity = trade_master_key(record, code)
+                if identity and not refresh:
+                    saved = ApartmentMaster().cached(identity)
+                    if saved:
+                        outcome.put((saved, "", ""))
+                        return
+                if road_query is not None:
+                    verified = resolve_entered_complex_address(record, code, road_query)
+                else:
+                    verified = (resolve_dashboard_address(record, code) if refresh or not address else None) or address
                 if verified:
+                    if road_query is None and normalize_number(verified.get("building_sub_no")) not in ("", "0"):
+                        # A trade can cite a building subnumber instead of the complex entrance.
+                        # Use a primary address only if the address DB links it to this exact name and lot.
+                        primary = resolve_dashboard_address({**record, "도로명": "", "도로명본번": ""}, code)
+                        if primary and all(
+                            primary.get(field) == verified.get(field) for field in ("road_name", "building_main_no")
+                        ):
+                            verified = primary
                     road_address = verified.get("road_addr", "")
                 else:
                     # Directory lookup can verify the official lot even if the local road DB has no match.
@@ -2522,7 +2638,7 @@ class DashboardApplication:
                         "building_main_no": number if road else "",
                         "building_sub_no": normalize_number(record.get("도로명부번")) or "0",
                     }
-                result = read_complex_master(record, verified, *keys, refresh=refresh)
+                result = read_complex_master(record, verified, *keys, refresh=refresh, road_only=road_query is not None)
                 outcome.put((result, "", road_address))
             except (ComplexInfoError, sqlite3.Error, OSError) as exc:
                 outcome.put((None, str(exc), road_address))

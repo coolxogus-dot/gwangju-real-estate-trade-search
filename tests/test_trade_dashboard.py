@@ -45,6 +45,22 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(west), 10)
         self.assertTrue(all(count == 1 and row["자치구"] == "서구" for count, row in west))
 
+    def test_selected_area_range_uses_full_period_and_recent_list_excludes_cancelled(self):
+        rows = pd.DataFrame([
+            {"거래일": "2026-10-01", "자치구": "서구", "아파트명": "테스트", "전용면적": "84.49",
+             "거래금액_만원": 50000},
+            *[{"거래일": "2026-11-01", "자치구": "서구", "아파트명": "테스트", "전용면적": "84.49",
+               "거래금액_만원": 40000} for _ in range(41)],
+            {"거래일": "2026-11-02", "자치구": "서구", "아파트명": "테스트", "전용면적": "84.49",
+             "거래금액_만원": 65000, "해제여부": "O"},
+            {"거래일": "2026-11-03", "자치구": "서구", "아파트명": "테스트", "전용면적": "84.50",
+             "거래금액_만원": 70000},
+        ])
+        stats = analyze_trades(rows, {}, ("서구",), "2026-10", "2026-11", date(2026, 12, 4), area_filter="84.49")
+        self.assertEqual(stats.price_range, (40000, 50000))
+        self.assertEqual(len(stats.valid_recent), 10)
+        self.assertEqual(stats.valid_recent["거래금액_만원"].unique().tolist(), [40000])
+
     def test_missing_month_and_confirmed_zero_are_distinguished(self):
         stats = analyze_trades(pd.DataFrame(), {"서구": {"2025-02"}}, ("서구",), "2025-01", "2025-02", date(2026,12,4))
         self.assertIsNone(stats.monthly[0].count)

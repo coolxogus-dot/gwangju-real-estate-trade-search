@@ -57,6 +57,17 @@ class CacheRefreshTest(unittest.TestCase):
             self.assertEqual(trade.refresh_trade_cache("example", ["29170"], datetime(2027, 1, 1)), 2)
         self.assertEqual([call.args[2] for call in request.call_args_list], ["202612", "202701"])
 
+    def test_2025_backfill_uses_only_missing_months_and_is_repeatable(self):
+        self.save("202501", [self.row(dealYear="2025", dealMonth="1")])
+        with patch.object(trade, "GWANGJU_DISTRICTS", {"12240": "서구"}), patch.object(
+            trade, "fetch_molit_month", return_value=[]
+        ) as request:
+            self.assertEqual(trade.backfill_2025_trade_cache("example"), 11)
+            self.assertEqual(trade.backfill_2025_trade_cache("example"), 0)
+            self.assertEqual([call.args[2] for call in request.call_args_list],
+                             [f"2025{month:02d}" for month in range(2, 13)])
+        self.assertEqual(len(trade.load_trade_cache("29140", ["202501"])), 1)
+
 
     def test_empty_api_response_preserves_populated_month_metadata(self):
         self.save("202611", [self.row(dealMonth="11")])
@@ -68,7 +79,6 @@ class CacheRefreshTest(unittest.TestCase):
             row = conn.execute("SELECT fetched_at, row_count FROM trade_cache_month").fetchone()
         self.assertEqual(row, ("2026-11-10 09:00:00", 1))
         self.assertIn("캐시 1건 유지", messages[0])
-
 
     def test_current_code_uses_populated_legacy_cache_but_retries_legacy_zero(self):
         self.save("202610", [self.row()])

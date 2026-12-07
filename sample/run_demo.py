@@ -145,8 +145,7 @@ def demo_dashboard(root, ym, xml, verify, capture, *, capture_detail):
 
         rank = home.ranking_table.get_children()[0]
         home.ranking_table.selection_set(rank)
-        home.open_ranked_complex(Mock(type=trade.tk.EventType.KeyPress))
-        detail = app.last_detail[0]
+        detail = home.open_ranked_complex(Mock(type=trade.tk.EventType.KeyPress))
         deadline = monotonic() + 8
         while detail.master_cards[0][0].cget("text") == "—" and monotonic() < deadline:
             root.update()

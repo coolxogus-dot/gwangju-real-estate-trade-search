@@ -17,6 +17,8 @@ FONT = "맑은 고딕"
 ALL = "5개 구 전체"
 MULTIPLE_DISTRICTS = "복수 선택"
 ALL_AREAS = "전체 면적"
+SUMMARY_TITLES = ("최근 3개월 최다 거래 단지", "전월 대비 거래 증가 동")
+COMMON_APARTMENT_SIZES = {59: 24, 74: 30, 76: 30, 84: 34, 101: 39}
 COMPLEX_FIELDS = ("자치구", "법정동", "아파트명", "지번")
 
 
@@ -42,6 +44,8 @@ class Statistics:
     areas: tuple[str, ...]
     complexes: tuple[tuple[str, ...], ...]
     top_trades: list[tuple[int, dict]]
+    valid_recent: pd.DataFrame
+    price_range: tuple[float, float] | None
 
 
 def preset_start(preset, current_start, end):
@@ -54,6 +58,16 @@ def preset_start(preset, current_start, end):
 
 def complex_value(value):
     return str(value).strip() if pd.notna(value) else ""
+
+
+def area_display(value):
+    if isinstance(value, str) and value == ALL_AREAS:
+        return ALL_AREAS
+    key = area_key(value)
+    if not key:
+        return "—"
+    size = COMMON_APARTMENT_SIZES.get(int(key.split(".")[0]))
+    return f"{key}㎡({size}평)" if size else f"{key}㎡"
 
 
 def cancelled_trade_mask(data):
@@ -85,6 +99,7 @@ def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=No
     area = pd.to_numeric(data["전용면적"], errors="coerce")
     data["평당가격"] = data["거래금액_만원"].where(data["거래금액_만원"] > 0) * 3.3 / area.where(area > 0)
     active = data.loc[~data["해제"]]
+    valid_prices = active.loc[active["거래금액_만원"].gt(0), "거래금액_만원"]
 
     def mean(values):
         value = values.mean()
@@ -148,6 +163,8 @@ def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=No
         recent=data.sort_values("거래일", ascending=False, kind="stable").head(40),
         missing_pairs=sum(not available(district, month) for district in districts for month in months),
         areas=observed, complexes=complexes, top_trades=top_trades,
+        valid_recent=active.sort_values("거래일", ascending=False, kind="stable").head(10),
+        price_range=(float(valid_prices.min()), float(valid_prices.max())) if not valid_prices.empty else None,
     )
 
 
@@ -158,7 +175,7 @@ class TradeDashboard:
         self.detail = apartment is not None
         self.actions = actions
         self.on_open_trade = on_open_trade
-        self.initial_area = area
+        self.selected_area = area
         self.initial_period = period
         self.master_areas = ()
         self.area_chips = {}
@@ -173,10 +190,10 @@ class TradeDashboard:
         self.stats = None
         self.apartment_stats = None
         self.series_stats = None
+        self.district_comparison = None
         self.apartment = apartment
         self.apartment_rows = {}
         self.trade_rows = {}
-        self.complex_names = {}
         self.create_widgets()
         self.reload()
 
@@ -190,11 +207,14 @@ class TradeDashboard:
         body = self.create_scrollable_body()
         header = tk.Frame(body, bg=BG)
         header.pack(fill="x")
-        for label, command in reversed(self.actions):
-            ttk.Button(header, text=label, style="Accent.TButton" if label == "검색" else "TButton",
-                       command=command).pack(side="right", padx=(8, 0))
         title = self.apartment[2] if self.detail else "광주 아파트 매매 실거래가"
         self.text(header, title, size=22, bold=True, wraplength=700, justify="left").pack(side="left")
+        for label, command in self.actions:
+            if label == "아파트 개별검색":
+                ttk.Button(header, text=label, style="Accent.TButton", width=16, padding=(8, 4),
+                           command=command).pack(side="left", padx=(12, 0))
+            else:
+                ttk.Button(header, text=label, command=command).pack(side="right")
         subtitle = " ".join(self.apartment[:2]) if self.detail else "광주 5개 구 · 2025년 이후 · 계약일 기준"
         self.text(body, subtitle, color=MUTED).pack(anchor="w", pady=(1, 8))
         self.api_status = self.text(body, color=MUTED, anchor="w")
@@ -240,24 +260,21 @@ class TradeDashboard:
         self.scope_label = self.text(scope, color=ACCENT, anchor="w", justify="left")
         self.scope_label.pack(side="left", fill="x", expand=True)
         self.clear_apartment_button = ttk.Button(scope, text="단지 선택 해제", command=self.clear_apartment)
-        self.area_filter = ttk.Combobox(scope, state="readonly", width=15, values=[ALL_AREAS])
-        self.area_filter.set(self.initial_area)
-        if not self.detail:
-            self.area_filter.pack(side="right", padx=(4, 9))
-            self.text(scope, "전용면적(㎡)", color=MUTED).pack(side="right")
-        self.area_filter.bind("<<ComboboxSelected>>", lambda event: self.render_apartment())
 
         indicators = tk.Frame(body, bg=BG)
         indicators.pack(fill="x", pady=(0, 9))
         self.metric_values = []
+        self.metric_titles = []
         titles = ("유효 거래 건수", "평당 평균 거래가")
         if not self.detail:
-            titles += ("최근 3개월 최다 거래 단지", "전월 대비 거래 증가 동")
+            titles += SUMMARY_TITLES
         for column, title in enumerate(titles):
             indicators.columnconfigure(column, weight=1, uniform="metric")
             card = self.panel(indicators)
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 6, 0))
-            self.text(card, title, bg=CARD, color=MUTED, bold=True).pack(anchor="w", padx=10, pady=(7, 0))
+            heading = self.text(card, title, bg=CARD, color=MUTED, bold=True)
+            heading.pack(anchor="w", padx=10, pady=(7, 0))
+            self.metric_titles.append(heading)
             value = self.text(card, bg=CARD, size=14, bold=True, anchor="w", justify="left", wraplength=200)
             value.pack(fill="x", padx=10, pady=(2, 0))
             note = self.text(card, bg=CARD, color=ACCENT, size=9, anchor="w")
@@ -277,7 +294,7 @@ class TradeDashboard:
         self.timeline.bind("<Leave>", lambda event: self.timeline.delete("timeline_hover"))
         self.comparison = None
         if not self.detail:
-            self.comparison, _ = self.make_chart(charts, 4, "자치구별 전체 면적 비교", self.draw_districts)
+            self.comparison, self.comparison_title = self.make_chart(charts, 4, "자치구별 전체 면적 비교", self.draw_districts)
             self.comparison.bind("<Button-1>", self.select_district_bar)
         self.district_hitboxes = []
 
@@ -291,21 +308,16 @@ class TradeDashboard:
         recent_header = tk.Frame(recent, bg=CARD)
         recent_header.pack(fill="x", padx=8, pady=(5, 4))
         self.text(recent_header, "최근 거래 내역", bg=CARD, size=12, bold=True).pack(side="left")
-        if not self.detail:
-            ttk.Button(recent_header, text="단지 찾기", command=self.find_apartment).pack(side="right")
-        self.complex_search = ttk.Combobox(recent_header, width=30)
-        if not self.detail:
-            self.complex_search.pack(side="right", padx=6)
-        self.complex_search.bind("<Return>", self.find_apartment)
-        self.complex_search.bind("<<ComboboxSelected>>", self.find_apartment)
-        self.complex_search.bind("<KeyRelease>", self.filter_complex_choices)
-        columns = ("계약일", "자치구", "법정동", "아파트명", "전용면적(㎡)", "거래금액(만원)", "구분")
+        column_sizes = [("계약일", 105), ("자치구", 62), ("법정동", 90), ("아파트명", 260),
+                        ("전용면적(㎡)", 110), ("거래금액(만원)", 130), ("구분", 70)]
+        column_sizes.insert(4, ("층", 50))
         style = ttk.Style(self.window)
         style.configure("TradeDashboard.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
                         rowheight=23, font=(FONT, 10))
         style.configure("TradeDashboard.Treeview.Heading", background=BORDER, foreground=TEXT, font=(FONT, 10, "bold"))
-        self.table = ttk.Treeview(recent, columns=columns, show="headings", height=3 if self.detail else 5, style="TradeDashboard.Treeview")
-        for name, width in zip(columns, (105, 62, 90, 260, 110, 130, 70)):
+        self.table = ttk.Treeview(recent, columns=[name for name, _ in column_sizes], show="headings",
+                                  height=8 if self.detail else 10, style="TradeDashboard.Treeview")
+        for name, width in column_sizes:
             self.table.heading(name, text=name)
             self.table.column(name, width=width, minwidth=50, anchor="w" if name == "아파트명" else "center")
         scroll = ttk.Scrollbar(recent, orient="vertical", command=self.table.yview)
@@ -324,7 +336,8 @@ class TradeDashboard:
         panel.grid(row=0, column=2, sticky="nsew")
         header = tk.Frame(panel, bg=CARD)
         header.pack(fill="x", padx=8, pady=(5, 4))
-        self.text(header, "거래 상위 10개 단지", bg=CARD, size=12, bold=True).pack(anchor="w")
+        self.ranking_title = self.text(header, "거래 상위 10개 단지", bg=CARD, size=12, bold=True)
+        self.ranking_title.pack(anchor="w")
         self.ranking_scope = self.text(header, bg=CARD, color=MUTED, size=8, wraplength=190,
                                        justify="left", height=2, anchor="nw")
         self.ranking_scope.pack(anchor="w")
@@ -332,13 +345,8 @@ class TradeDashboard:
         style.configure("Ranking.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
                         rowheight=22, font=(FONT, 8))
         style.configure("Ranking.Treeview.Heading", font=(FONT, 8, "bold"), padding=0)
-        columns = ("순위", "구", "동", "아파트명", "유효거래건수")
-        self.ranking_table = ttk.Treeview(panel, columns=columns, show="headings", height=10,
+        self.ranking_table = ttk.Treeview(panel, show="headings", height=10,
                                           style="Ranking.Treeview", selectmode="browse")
-        for name, width in zip(columns, (24, 35, 38, 39, 66)):
-            self.ranking_table.heading(name, text=name)
-            self.ranking_table.column(name, width=width, minwidth=width, stretch=name == "아파트명",
-                                      anchor="w" if name == "아파트명" else "center")
         self.ranking_table.pack(fill="x", padx=3, pady=(0, 6))
         self.ranking_table.bind("<Motion>", self.show_ranked_name)
         self.ranking_table.bind("<Leave>", lambda event: self.ranking_scope.configure(text=self.ranking_caption))
@@ -351,6 +359,9 @@ class TradeDashboard:
             return
         self.ranking_table.delete(*self.ranking_table.get_children())
         self.ranking_records.clear()
+        self.configure_ranking_columns((("순위", 24), ("구", 35), ("동", 38), ("아파트명", 39), ("유효거래건수", 66)),
+                                       stretch="아파트명")
+        self.ranking_title.configure(text="거래 상위 10개 단지")
         self.ranking_table.configure(height=max(1, len(top_trades)))
         district = self.district.get()
         label = "해제 거래 제외 · 전체 면적" if top_trades else "선택 기간에 순위를 집계할 거래가 없습니다"
@@ -362,6 +373,29 @@ class TradeDashboard:
             ))
             self.ranking_records[item] = {**record, "전용면적": ""}
 
+    def configure_ranking_columns(self, columns, *, stretch):
+        self.ranking_table.configure(columns=[name for name, _ in columns])
+        for name, width in columns:
+            self.ranking_table.heading(name, text=name)
+            self.ranking_table.column(name, width=width, minwidth=width, stretch=name == stretch,
+                                      anchor="w" if name == "아파트명" else "center")
+
+    def render_selected_trades(self, stats, area):
+        self.ranking_table.delete(*self.ranking_table.get_children())
+        self.ranking_records.clear()
+        self.configure_ranking_columns((("계약일", 84), ("층", 30), ("거래금액(만원)", 85)), stretch="거래금액(만원)")
+        self.ranking_title.configure(text="선택 단지 최근 거래 10건")
+        suffix = "해제 거래 제외" if not stats.valid_recent.empty else "유효 거래 없음"
+        self.ranking_caption = f"{area_display(area)} · {suffix}"
+        self.ranking_scope.configure(text=self.ranking_caption)
+        self.ranking_table.configure(height=max(1, len(stats.valid_recent)))
+        for row in stats.valid_recent.to_dict("records"):
+            amount = row["거래금액_만원"]
+            self.ranking_table.insert("", "end", values=(
+                row["거래일"].strftime("%Y-%m-%d"), complex_value(row.get("층")) or "—",
+                f"{amount:,.0f}" if pd.notna(amount) else "—",
+            ))
+
     def show_ranked_name(self, event):
         record = self.ranking_records.get(self.ranking_table.identify_row(event.y))
         self.ranking_scope.configure(text=record["아파트명"] if record else self.ranking_caption)
@@ -372,10 +406,11 @@ class TradeDashboard:
                 else selected[0] if selected else "")
         record = self.ranking_records.get(item)
         if record:
-            self.on_open_trade(record, self)
+            return self.on_open_trade(record, self)
 
     def create_scrollable_body(self):
         canvas = tk.Canvas(self.window, bg=BG, highlightthickness=0, yscrollincrement=24)
+        self.body_canvas = canvas
         scrollbar = ttk.Scrollbar(self.window, orient="vertical", command=canvas.yview)
         scrollbar.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
@@ -473,8 +508,7 @@ class TradeDashboard:
             self.coverage_label.configure(text="시작월을 종료월 이하로 선택하세요.")
             self.stats = self.apartment_stats = self.series_stats = None
             self.scope_label.configure(text="")
-            self.area_filter["values"] = [ALL_AREAS]
-            self.area_filter.set(ALL_AREAS)
+            self.selected_area = ALL_AREAS
             self.apartment_rows.clear()
             self.clear_apartment_button.pack_forget()
             for value, note in self.metric_values:
@@ -489,62 +523,26 @@ class TradeDashboard:
             self.rows, self.coverage, districts, start, end, self.today,
             apartment=self.apartment if self.detail else None,
         )
-        self.complex_names = {self.complex_label(key): key for key in stats.complexes}
-        self.filter_complex_choices()
         missing = f" · 미확인 자치구·월 {stats.missing_pairs:,}개" if stats.missing_pairs else ""
         partial = " · 이번 달 집계는 진행 중" if end == self.today.strftime("%Y-%m") else ""
         self.coverage_label.configure(text=f"{start} ~ {end} · {len(districts)}개 구{missing}{partial}")
-        self.render_ranking(stats.top_trades)
 
         if self.apartment and self.apartment[0] not in districts:
             self.apartment = None
+            self.selected_area = ALL_AREAS
         self.apartment_rows.clear()
         self.trade_rows.clear()
         self.table.delete(*self.table.get_children())
         selected_row = None
         for record in stats.recent.to_dict("records"):
-            amount = record["거래금액_만원"]
-            row = self.table.insert("", "end", values=(
-                record["거래일"].strftime("%Y-%m-%d"), record["자치구"], record["법정동"],
-                record["아파트명"], record["전용면적"], f"{amount:,.0f}" if pd.notna(amount) else "—",
-                "해제" if record["해제"] else "매매",
-            ), tags=("cancelled",) if record["해제"] else ())
+            row = self.insert_recent_trade(record)
             apartment = tuple(complex_value(record[field]) for field in COMPLEX_FIELDS)
             self.apartment_rows[row] = apartment
             self.trade_rows[row] = record
-            if self.apartment == apartment and selected_row is None:
+            if self.apartment == apartment and area_key(record["전용면적"]) == self.selected_area and selected_row is None:
                 selected_row = row
         if selected_row:
             self.table.selection_set(selected_row)
-        self.render_apartment()
-        self.draw_districts()
-
-    def complex_label(self, key):
-        return " ".join(key[:3]) + (f" (지번 {key[3]})" if key[3] else "")
-
-    def filter_complex_choices(self, event=None):
-        search = "".join(self.complex_search.get().casefold().split())
-        matches = [label for label in self.complex_names if search in "".join(label.casefold().split())]
-        self.complex_search["values"] = matches
-
-    def find_apartment(self, event=None):
-        if self.stats is None:
-            return
-        self.filter_complex_choices()
-        entered = self.complex_search.get().strip()
-        choices = tuple(self.complex_search["values"])
-        match = self.complex_names.get(entered)
-        if match is None and entered and len(choices) == 1:
-            match = self.complex_names[choices[0]]
-        if match is None:
-            status = "후보가 여러 개입니다. 목록에서 주소까지 확인해 선택하세요." if choices and entered else "선택한 기간·자치구에서 일치하는 단지가 없습니다."
-            self.scope_label.configure(text=status)
-            return
-        self.apartment = match
-        self.complex_search.set(self.complex_label(match))
-        selected = self.table.selection()
-        if selected:
-            self.table.selection_remove(*selected)
         self.render_apartment()
 
     def open_selected_trade(self, event=None):
@@ -559,6 +557,16 @@ class TradeDashboard:
         return "break"
 
     def create_master_cards(self, body):
+        identity = self.panel(body)
+        identity.pack(fill="x", pady=(0, 8))
+        self.text(identity, f"실거래 표기명  {self.apartment[2]}", bg=CARD,
+                  bold=True, anchor="w").pack(fill="x", padx=12, pady=(6, 1))
+        self.master_official_name = self.text(identity, "K-apt 공식 단지명  확인 중", bg=CARD, anchor="w")
+        self.master_official_name.pack(fill="x", padx=12)
+        self.master_match_address = self.text(identity, "매칭 주소  확인 중", bg=CARD, color=MUTED,
+                                              anchor="w", justify="left", wraplength=810)
+        self.master_match_address.pack(fill="x", padx=12, pady=(1, 6))
+
         address = tk.Frame(body, bg=BG)
         address.pack(fill="x", pady=(0, 8))
         self.master_address = self.text(address, "단지 주소 확인 중", color=MUTED, size=11)
@@ -584,6 +592,7 @@ class TradeDashboard:
         status = tk.Frame(body, bg=BG)
         status.pack(fill="x", pady=(0, 6))
         self.master_retry = ttk.Button(status, text="기본정보 다시 조회")
+        self.master_road_search = ttk.Button(status, text="도로명주소로 조회")
         self.master_label = self.text(status, "저장된 단지 기본정보 확인 중…", color=MUTED, anchor="w",
                                       justify="left", wraplength=690)
         self.master_label.pack(side="left", fill="x", expand=True)
@@ -597,14 +606,21 @@ class TradeDashboard:
         self.window.clipboard_append(value)
         self.master_label.configure(text="도로명주소를 복사했습니다.")
 
-    def show_master(self, result, error="", fallback_address=""):
+    def show_master(self, result, error="", fallback_address="", *, reference=False):
         profile = result.profile if result else None
+        official_name = (profile.name if profile else "") or ("단지별 등록명 미확인" if reference else "미확인")
+        self.master_official_name.configure(text=f"K-apt 공식 단지명  {official_name}")
+        if profile and profile.match_address:
+            match = f"{profile.match_address} ({profile.match_basis})"
+        else:
+            match = "다시 조회하면 확인할 수 있습니다" if profile else "미확인"
+        self.master_match_address.configure(text=f"매칭 주소  {match}")
         address = (profile.address if profile else "") or fallback_address
         self.master_address.configure(text=address or "도로명주소 미확인")
         if address:
             self.copy_address_button.state(["!disabled"])
         if profile:
-            households = profile.households
+            households = profile.households or None
             parking = profile.parking
             parking_note = f"세대당 {parking/households:.2f}대" if parking is not None and households else ""
             values = (
@@ -620,16 +636,24 @@ class TradeDashboard:
         if result:
             self.master_areas = result.areas
         message = error or (result.error if result else "") or (profile.parking_error if profile else "")
-        if not message:
+        if reference:
+            message = "제공 자료 기준 단지별 정보"
+        elif not message:
             message = "저장된 공동주택 기본정보" if result and result.cached else "국토교통부 공동주택 기본정보"
         self.master_label.configure(text=message)
-        if not profile or None in (profile.households, profile.buildings, profile.parking) or not (
-            profile.approval_date and profile.heating
+        if not reference and (
+            not profile or not profile.households or None in (profile.buildings, profile.parking)
+            or not (profile.approval_date and profile.heating and profile.match_address)
         ):
             self.master_retry.state(["!disabled"])
             self.master_retry.pack(side="right", padx=(6, 0))
         else:
             self.master_retry.pack_forget()
+        if not profile and not reference:
+            self.master_road_search.state(["!disabled"])
+            self.master_road_search.pack(side="right", padx=(6, 0))
+        else:
+            self.master_road_search.pack_forget()
         self.render_apartment()
 
     def update_area_chips(self, selections, chosen):
@@ -639,7 +663,7 @@ class TradeDashboard:
             self.area_chips = {}
             for index, value in enumerate(selections):
                 button = tk.Button(
-                    self.area_chip_row, text=value if value == ALL_AREAS else f"{value}㎡",
+                    self.area_chip_row, text=area_display(value),
                     command=lambda selected=value: self.select_area(selected), relief="flat",
                     bd=0, padx=12, pady=4, font=(FONT, 10, "bold"), cursor="hand2",
                     activebackground=ACCENT, activeforeground=BG,
@@ -650,26 +674,37 @@ class TradeDashboard:
             button.configure(bg=ACCENT if value == chosen else CARD, fg=BG if value == chosen else TEXT)
 
     def select_area(self, value):
-        self.area_filter.set(value)
+        self.selected_area = value
         self.render_apartment()
 
     def select_apartment(self, event=None):
         selected = self.table.selection()
         apartment = self.apartment_rows.get(selected[0]) if selected else None
-        if apartment and apartment[2] and apartment != self.apartment:
+        if not apartment or not apartment[2]:
+            return
+        area = area_key(self.trade_rows[selected[0]]["전용면적"])
+        if not area:
+            self.scope_label.configure(text="선택 거래의 전용면적을 확인할 수 없습니다.")
+            return
+        if (apartment, area) != (self.apartment, self.selected_area):
             self.apartment = apartment
-            self.complex_search.set(self.complex_label(apartment))
+            self.selected_area = area
             self.render_apartment()
 
     def clear_apartment(self):
         self.apartment = None
-        self.complex_search.set("")
-        self.filter_complex_choices()
+        self.selected_area = ALL_AREAS
+        self.district.set(ALL)
+        months = self.start["values"]
+        self.start.set(months[0])
+        self.end.set(months[-1])
+        self.preset.set("")
         selected = self.table.selection()
         if selected:
             self.table.selection_remove(*selected)
-        if self.stats is not None:
-            self.render_apartment()
+        self.render()
+        self.table.yview_moveto(0)
+        self.body_canvas.yview_moveto(0)
 
     def render_apartment(self):
         general = self.stats
@@ -687,18 +722,19 @@ class TradeDashboard:
             scope = f"선택 단지 · {' '.join(current[:3])}" + (f" (지번 {current[3]})" if current[3] else "")
         self.scope_label.configure(text=scope)
         if current and not self.detail:
-            self.clear_apartment_button.pack(side="right", before=self.area_filter)
+            self.clear_apartment_button.pack(side="right")
         else:
             self.clear_apartment_button.pack_forget()
         base = self.apartment_stats or general
-        areas = area_values((*base.areas, *self.master_areas)) if self.detail else base.areas
-        selections = [ALL_AREAS, *areas]
-        self.area_filter["values"] = selections
-        if self.area_filter.get() not in selections:
-            self.area_filter.set(ALL_AREAS)
-        chosen = self.area_filter.get()
+        chosen = self.selected_area if current else ALL_AREAS
         if self.detail:
+            selections = [ALL_AREAS, *area_values((*base.areas, *self.master_areas))]
+            if self.selected_area not in selections:
+                self.selected_area = ALL_AREAS
+            chosen = self.selected_area
             self.update_area_chips(selections, chosen)
+        elif current and chosen != ALL_AREAS:
+            self.scope_label.configure(text=f"{scope} · {area_display(chosen)}")
         title = "선택 단지 월별 거래 추이" if current else "월별 거래 추이"
         self.series_stats = base
         if chosen != ALL_AREAS:
@@ -707,7 +743,7 @@ class TradeDashboard:
                 self.rows, self.coverage, districts, self.start.get(), self.end.get(), self.today,
                 apartment=current, area_filter=chosen,
             )
-            title += f" · {chosen}㎡"
+            title += f" · {area_display(chosen)}"
         self.timeline_title.configure(text=title)
         stats = self.series_stats
         top, growth = general.top_complex, general.growth
@@ -719,6 +755,28 @@ class TradeDashboard:
             (growth[0] if growth else ("증가 없음" if general.growth_period else "비교 자료 부족"),
              (f"+{growth[1]:,}건 · " if growth else "") + (general.growth_period or "완료월 두 달 기준")),
         )
+        if not self.detail:
+            selected = current is not None and chosen != ALL_AREAS
+            headings = ("선택 단지 최고 거래가", "선택 단지 최저 거래가") if selected else SUMMARY_TITLES
+            for widget, heading in zip(self.metric_titles[2:], headings):
+                widget.configure(text=heading)
+            self.district_comparison = None
+            self.comparison_title.configure(text="자치구별 전체 면적 비교")
+            if selected:
+                minimum, maximum = stats.price_range or (None, None)
+                values = values[:2] + tuple(
+                    (f"{price:,.0f}만원" if price is not None else "유효 거래 없음", f"{area_display(chosen)} · 선택 기간")
+                    for price in (maximum, minimum)
+                )
+                self.render_selected_trades(stats, chosen)
+                self.district_comparison = analyze_trades(
+                    self.rows, self.coverage, self.districts, self.start.get(), self.end.get(), self.today,
+                    area_filter=chosen,
+                ).districts
+                self.comparison_title.configure(text=f"자치구별 {area_display(chosen)}")
+            else:
+                self.render_ranking(general.top_trades)
+            self.draw_districts()
         for widgets, pair in zip(self.metric_values, values):
             for widget, value in zip(widgets, pair):
                 widget.configure(text=value)
@@ -726,15 +784,19 @@ class TradeDashboard:
             self.show_detail_trades(stats.recent)
         self.draw_timeline()
 
+    def insert_recent_trade(self, record):
+        amount = record["거래금액_만원"]
+        floor = complex_value(record.get("층")) or "—"
+        return self.table.insert("", "end", values=(
+            record["거래일"].strftime("%Y-%m-%d"), record["자치구"], record["법정동"],
+            record["아파트명"], floor, area_display(record["전용면적"]),
+            f"{amount:,.0f}" if pd.notna(amount) else "—", "해제" if record["해제"] else "매매",
+        ), tags=("cancelled",) if record["해제"] else ())
+
     def show_detail_trades(self, rows):
         self.table.delete(*self.table.get_children())
         for record in rows.to_dict("records"):
-            amount = record["거래금액_만원"]
-            self.table.insert("", "end", values=(
-                record["거래일"].strftime("%Y-%m-%d"), record["자치구"], record["법정동"],
-                record["아파트명"], record["전용면적"], f"{amount:,.0f}" if pd.notna(amount) else "—",
-                "해제" if record["해제"] else "매매",
-            ), tags=("cancelled",) if record["해제"] else ())
+            self.insert_recent_trade(record)
 
     def show_timeline_hover(self, event):
         canvas = self.timeline
@@ -836,7 +898,7 @@ class TradeDashboard:
         if not self.stats or canvas.winfo_width() < 100:
             return
         w, h = canvas.winfo_width(), canvas.winfo_height()
-        data = self.stats.districts
+        data = self.district_comparison or self.stats.districts
         highest = max((count or 0 for _, count, _ in data), default=0) or 1
         gap = min(39, (h-24) / len(data))
         canvas.create_text(w-9, 9, anchor="e", text="거래 건수 / 평균 평당가", fill=MUTED, font=(FONT, 8))
