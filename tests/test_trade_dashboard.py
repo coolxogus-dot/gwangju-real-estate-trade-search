@@ -72,7 +72,7 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(preset_start("3","2025-01","2026-12"),"2026-10")
         self.assertEqual(preset_start("6","2025-01","2026-12"),"2026-07")
         self.assertEqual(preset_start("12","2026-11","2026-12"),"2026-01")
-        self.assertEqual(preset_start("12","2025-04","2026-12"),"2025-04")
+        self.assertEqual(preset_start("12","2025-04","2026-12"),"2026-01")
         self.assertEqual(preset_start("6","2025-01","2025-02"),"2025-01")
 
     def test_complex_selection_distinguishes_same_name_and_preserves_full_months(self):

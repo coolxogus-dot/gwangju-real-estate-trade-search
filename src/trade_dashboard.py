@@ -18,7 +18,8 @@ ALL = "5개 구 전체"
 MULTIPLE_DISTRICTS = "복수 선택"
 ALL_AREAS = "전체 면적"
 SUMMARY_TITLES = ("최근 3개월 최다 거래 단지", "전월 대비 거래 증가 동")
-COMMON_APARTMENT_SIZES = {59: 24, 74: 30, 76: 30, 84: 34, 101: 39}
+COMMON_APARTMENT_SIZES = {39: 18, 49: 21, 59: 25, 74: 30, 84: 34, 99: 39, 114: 45, 134: 51}
+LARGE_SIZE = "60평 이상"
 COMPLEX_FIELDS = ("자치구", "법정동", "아파트명", "지번")
 
 
@@ -46,28 +47,34 @@ class Statistics:
     top_trades: list[tuple[int, dict]]
     valid_recent: pd.DataFrame
     price_range: tuple[float, float] | None
+    price_names: tuple[str, str]
 
 
 def preset_start(preset, current_start, end):
     if not preset:
         return current_start
     boundary = str(pd.Period(end, freq="M") - (int(preset) - 1))
-    start = min(current_start, boundary) if preset == "12" else boundary
-    return max("2025-01", start)
+    return max("2025-01", boundary)
 
 
 def complex_value(value):
     return str(value).strip() if pd.notna(value) else ""
 
 
-def area_display(value):
+def common_size(key):
+    area = int(key.split(".")[0]) if key else 0
+    size = COMMON_APARTMENT_SIZES.get(area)
+    return LARGE_SIZE if area >= 150 else f"{size}평" if size else "기타"
+
+
+def area_display(value, *, include_size=True):
     if isinstance(value, str) and value == ALL_AREAS:
         return ALL_AREAS
     key = area_key(value)
     if not key:
         return "—"
-    size = COMMON_APARTMENT_SIZES.get(int(key.split(".")[0]))
-    return f"{key}㎡({size}평)" if size else f"{key}㎡"
+    size = common_size(key)
+    return f"{key}㎡({size})" if include_size and size != "기타" else f"{key}㎡"
 
 
 def cancelled_trade_mask(data):
@@ -76,7 +83,7 @@ def cancelled_trade_mask(data):
     return flag.isin(("O", "Y", "1", "해제")) | cancel_day.str.fullmatch(r"\d{8}|\d{4}-\d{2}-\d{2}")
 
 
-def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=None, area_filter=""):
+def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=None, area_filter="", sizes=()):
     months = list(pd.period_range(start, end, freq="M").astype(str))
     data = rows.copy()
     for column in ("자치구", "거래일", "법정동", "아파트명", "지번", "전용면적", "거래금액_만원", "해제여부", "해제사유발생일"):
@@ -89,6 +96,8 @@ def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=No
         for column, value in zip(COMPLEX_FIELDS, apartment):
             data = data.loc[data[column].map(complex_value).eq(value)]
     data["면적코드"] = data["전용면적"].map(area_key)
+    if sizes:
+        data = data.loc[data["면적코드"].map(common_size).isin(sizes)].copy()
     observed = area_values(data["면적코드"].unique())
     identities = data.loc[data["아파트명"].fillna("").ne(""), list(COMPLEX_FIELDS)].drop_duplicates()
     complexes = tuple(sorted({tuple(map(complex_value, row)) for row in identities.itertuples(index=False, name=None)}))
@@ -100,6 +109,10 @@ def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=No
     data["평당가격"] = data["거래금액_만원"].where(data["거래금액_만원"] > 0) * 3.3 / area.where(area > 0)
     active = data.loc[~data["해제"]]
     valid_prices = active.loc[active["거래금액_만원"].gt(0), "거래금액_만원"]
+    price_names = tuple(
+        complex_value(active.loc[active["거래금액_만원"].eq(price), "아파트명"].iloc[0])
+        for price in (valid_prices.min(), valid_prices.max())
+    ) if not valid_prices.empty else ("", "")
 
     def mean(values):
         value = values.mean()
@@ -165,6 +178,7 @@ def analyze_trades(rows, coverage, districts, start, end, today, *, apartment=No
         areas=observed, complexes=complexes, top_trades=top_trades,
         valid_recent=active.sort_values("거래일", ascending=False, kind="stable").head(10),
         price_range=(float(valid_prices.min()), float(valid_prices.max())) if not valid_prices.empty else None,
+        price_names=price_names,
     )
 
 
@@ -233,18 +247,18 @@ class TradeDashboard:
                                          self.apartment[0] if self.detail else ALL, 13)
         if self.detail:
             self.district.state(["disabled"])
-        self.start = self.make_filter(filters, "시작월", months, months[0], 10)
+        self.start = self.make_filter(filters, "시작월", months, preset_start("12", months[0], months[-1]), 10)
         self.end = self.make_filter(filters, "종료월", months, months[-1], 10)
         if self.initial_period:
             self.start.set(self.initial_period[0])
             self.end.set(self.initial_period[1])
-        self.preset = tk.StringVar(master=self.window, value="")
+        self.preset = tk.StringVar(master=self.window, value="" if self.initial_period else "12")
         self.start.bind("<<ComboboxSelected>>", self.change_start)
         self.end.bind("<<ComboboxSelected>>", self.change_preset)
         style = ttk.Style(self.window)
         style.configure("TradeDashboard.TCheckbutton", background=CARD, foreground=TEXT, padding=2)
         style.map("TradeDashboard.TCheckbutton", background=[("active", BORDER)])
-        for number, text in (("3", "최근 3개월"), ("6", "6개월"), ("12", "12개월 이상")):
+        for number, text in (("3", "최근 3개월"), ("6", "6개월"), ("12", "12개월")):
             ttk.Checkbutton(
                 filters, text=text, variable=self.preset, onvalue=number, offvalue="",
                 command=self.change_preset, style="TradeDashboard.TCheckbutton",
@@ -255,6 +269,15 @@ class TradeDashboard:
             self.create_district_checks(filter_panel, filters)
         self.coverage_label = self.text(body, color=MUTED, anchor="w")
         self.coverage_label.pack(fill="x", pady=(6, 1))
+        self.size_checks = {}
+        if not self.detail:
+            sizes = tk.Frame(body, bg=CARD)
+            sizes.pack(fill="x", pady=(2, 4))
+            self.text(sizes, "통상 평형", bg=CARD, bold=True).pack(side="left", padx=6)
+            for label in [*(f"{size}평" for size in COMMON_APARTMENT_SIZES.values()), LARGE_SIZE]:
+                checked = self.size_checks[label] = tk.BooleanVar(master=self.window)
+                ttk.Checkbutton(sizes, text=label, variable=checked, command=self.change_sizes,
+                                style="TradeDashboard.TCheckbutton").pack(side="left", padx=3)
         scope = tk.Frame(body, bg=BG)
         scope.pack(fill="x", pady=(0, 6))
         self.scope_label = self.text(scope, color=ACCENT, anchor="w", justify="left")
@@ -265,7 +288,7 @@ class TradeDashboard:
         indicators.pack(fill="x", pady=(0, 9))
         self.metric_values = []
         self.metric_titles = []
-        titles = ("유효 거래 건수", "평당 평균 거래가")
+        titles = ("유효 거래 건수", "평당 평균 거래가", "최고가", "최저가")
         if not self.detail:
             titles += SUMMARY_TITLES
         for column, title in enumerate(titles):
@@ -279,6 +302,11 @@ class TradeDashboard:
             value.pack(fill="x", padx=10, pady=(2, 0))
             note = self.text(card, bg=CARD, color=ACCENT, size=9, anchor="w")
             note.pack(fill="x", padx=10, pady=(0, 7))
+            def wrap_metric(event, labels=(heading, value, note)):
+                for label in labels:
+                    label.configure(wraplength=max(50, event.width - 20))
+
+            card.bind("<Configure>", wrap_metric)
             self.metric_values.append((value, note))
 
         charts = tk.Frame(body, bg=BG)
@@ -309,7 +337,7 @@ class TradeDashboard:
         recent_header.pack(fill="x", padx=8, pady=(5, 4))
         self.text(recent_header, "최근 거래 내역", bg=CARD, size=12, bold=True).pack(side="left")
         column_sizes = [("계약일", 105), ("자치구", 62), ("법정동", 90), ("아파트명", 260),
-                        ("전용면적(㎡)", 110), ("거래금액(만원)", 130), ("구분", 70)]
+                        ("전용면적(㎡)", 110), ("통상 평형", 80), ("거래금액(만원)", 130), ("구분", 70)]
         column_sizes.insert(4, ("층", 50))
         style = ttk.Style(self.window)
         style.configure("TradeDashboard.Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
@@ -488,6 +516,11 @@ class TradeDashboard:
         self.start.set(preset_start(self.preset.get(), self.start.get(), self.end.get()))
         self.render()
 
+    def change_sizes(self):
+        self.apartment = None
+        self.selected_area = ALL_AREAS
+        self.render()
+
     def reload(self):
         try:
             self.rows, self.coverage = self.load_data()
@@ -519,13 +552,16 @@ class TradeDashboard:
             self.draw_timeline()
             self.draw_districts()
             return
+        sizes = tuple(label for label, checked in self.size_checks.items() if checked.get())
         stats = self.stats = analyze_trades(
             self.rows, self.coverage, districts, start, end, self.today,
             apartment=self.apartment if self.detail else None,
+            sizes=sizes,
         )
         missing = f" · 미확인 자치구·월 {stats.missing_pairs:,}개" if stats.missing_pairs else ""
         partial = " · 이번 달 집계는 진행 중" if end == self.today.strftime("%Y-%m") else ""
-        self.coverage_label.configure(text=f"{start} ~ {end} · {len(districts)}개 구{missing}{partial}")
+        size_scope = (" · " + (", ".join(sizes) or "전체 평형")) if not self.detail else ""
+        self.coverage_label.configure(text=f"{start} ~ {end} · {len(districts)}개 구{missing}{partial}{size_scope}")
 
         if self.apartment and self.apartment[0] not in districts:
             self.apartment = None
@@ -696,9 +732,11 @@ class TradeDashboard:
         self.selected_area = ALL_AREAS
         self.district.set(ALL)
         months = self.start["values"]
-        self.start.set(months[0])
+        self.start.set(preset_start("12", months[0], months[-1]))
         self.end.set(months[-1])
-        self.preset.set("")
+        self.preset.set("12")
+        for checked in self.size_checks.values():
+            checked.set(False)
         selected = self.table.selection()
         if selected:
             self.table.selection_remove(*selected)
@@ -748,9 +786,13 @@ class TradeDashboard:
         stats = self.series_stats
         top, growth = general.top_complex, general.growth
         known = any(month.count is not None for month in stats.monthly)
+        minimum, maximum = stats.price_range or (None, None)
+        low_name, high_name = stats.price_names
         values = (
             (f"{stats.total:,}건" if known else "자료 없음", "선택 단지 · 해제 제외" if current else "해제 신고 제외"),
             (f"{stats.unit_price:,.0f}만원" if stats.unit_price is not None else "자료 없음", "전용면적 3.3㎡ 기준"),
+            (f"{maximum:,.0f}만원" if maximum is not None else "자료 없음", high_name),
+            (f"{minimum:,.0f}만원" if minimum is not None else "자료 없음", low_name),
             (top[0] if top else "자료 없음", f"{top[1]:,}건 · 선택 종료월까지" if top else "선택 기간 내 최근 3개월"),
             (growth[0] if growth else ("증가 없음" if general.growth_period else "비교 자료 부족"),
              (f"+{growth[1]:,}건 · " if growth else "") + (general.growth_period or "완료월 두 달 기준")),
@@ -758,13 +800,12 @@ class TradeDashboard:
         if not self.detail:
             selected = current is not None and chosen != ALL_AREAS
             headings = ("선택 단지 최고 거래가", "선택 단지 최저 거래가") if selected else SUMMARY_TITLES
-            for widget, heading in zip(self.metric_titles[2:], headings):
+            for widget, heading in zip(self.metric_titles[4:], headings):
                 widget.configure(text=heading)
             self.district_comparison = None
             self.comparison_title.configure(text="자치구별 전체 면적 비교")
             if selected:
-                minimum, maximum = stats.price_range or (None, None)
-                values = values[:2] + tuple(
+                values = values[:4] + tuple(
                     (f"{price:,.0f}만원" if price is not None else "유효 거래 없음", f"{area_display(chosen)} · 선택 기간")
                     for price in (maximum, minimum)
                 )
@@ -789,7 +830,8 @@ class TradeDashboard:
         floor = complex_value(record.get("층")) or "—"
         return self.table.insert("", "end", values=(
             record["거래일"].strftime("%Y-%m-%d"), record["자치구"], record["법정동"],
-            record["아파트명"], floor, area_display(record["전용면적"]),
+            record["아파트명"], floor, area_display(record["전용면적"], include_size=False),
+            common_size(area_key(record["전용면적"])),
             f"{amount:,.0f}" if pd.notna(amount) else "—", "해제" if record["해제"] else "매매",
         ), tags=("cancelled",) if record["해제"] else ())
 

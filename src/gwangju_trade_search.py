@@ -2570,7 +2570,8 @@ class DashboardApplication:
         detail = TradeDashboard(
             self.root, GWANGJU_DISTRICTS.values(), lambda: (self.home.rows, self.home.coverage),
             apartment=key, area=area_key(record.get("전용면적")) or ALL_AREAS,
-            period=None if all_months else (source.start.get(), source.end.get()),
+            period=(source.start["values"][0], source.end["values"][-1])
+            if all_months else (source.start.get(), source.end.get()),
         )
         detail.window.lift()
         detail.master_retry.configure(command=lambda: self.load_detail_master(detail, record, address, code, refresh=True))

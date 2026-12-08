@@ -132,9 +132,16 @@ def demo_dashboard(root, ym, xml, verify, capture, *, capture_detail):
         app = trade.DashboardApplication(window, auto_refresh=False)
         window.title("광주 실거래가 대시보드 | 합성 오프라인 데모")
         home = app.home
-        home.start.set(str(max(month - 3, pd.Period("2025-01"))))
-        home.district.set("서구")
-        home.render()
+        if verify:
+            assert home.start.get() == str(max(month - 11, pd.Period("2025-01")))
+            assert home.preset.get() == "12"
+            baseline = home.stats.total
+            home.size_checks["25평"].set(True)
+            home.change_sizes()
+            assert home.stats.total == 0
+            home.clear_apartment()
+            assert home.stats.total == baseline
+            assert "통상 평형" in home.table["columns"]
         window.deiconify()
         root.update()
         capture("04-dashboard.png", window)
